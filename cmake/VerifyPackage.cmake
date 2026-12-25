@@ -1,0 +1,13 @@
+foreach(archive IN LISTS CPACK_PACKAGE_FILES)
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E tar tf "${archive}"
+                  RESULT_VARIABLE status OUTPUT_VARIABLE contents ERROR_VARIABLE message)
+  if(NOT status EQUAL 0)
+    message(FATAL_ERROR "Cannot inspect release archive: ${message}")
+  endif()
+  foreach(item IN LISTS CPACK_OCTO_REQUIRED_PATHS)
+    string(FIND "${contents}" "octofractalis/${item}" found)
+    if(found EQUAL -1)
+      message(FATAL_ERROR "Archive missing octofractalis/${item}")
+    endif()
+  endforeach()
+endforeach()

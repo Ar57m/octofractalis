@@ -1,0 +1,64 @@
+{
+  "mode": 2,
+  "renderType": 0,
+  "expressions": [
+    "c-0.123456789012345678901234567890123456789",
+    "",
+    "",
+    ""
+  ],
+  "iterations": 2,
+  "escapeRadius": "2e-30",
+  "isJulia": false,
+  "fastMode": false,
+  "showLake": false,
+  "ignore_it": false,
+  "offsetX": "0.123456789012345678901234567890123456789",
+  "offsetY": "0",
+  "zoom": "1e30",
+  "renderWidth": 96,
+  "renderHeight": 80,
+  "renderResMultiplier": 1,
+  "lakeGradCount": 32,
+  "outGradCount": 32,
+  "juliaC": [
+    -0.8,
+    0.16,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "zInit": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "seedOut": [
+    "0x550505",
+    "0x00ffff",
+    "0xff00ff",
+    "0xffffff",
+    "0x22dd33",
+    "0x004488",
+    "0x6600aa",
+    "0x222222"
+  ],
+  "seedLake": [
+    "0x000000",
+    "0x000000"
+  ],
+  "orbitSamples": 32,
+  "orbitBurnIn": 0,
+  "orbitSeed": 0,
+  "orbitGamma": 0.72,
+  "orbitExposure": 1.0,
+  "fractionBits": 256
+}

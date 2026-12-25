@@ -1,17 +1,21 @@
 #include <csignal>
+#include "resource_paths.h"
+#include <unordered_map>
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 #include <SDL3/SDL_dialog.h>
-#include "imgui/imgui.h"
+#include "imgui.h"
 #include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_sdlrenderer3.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "core/app_core.h"
+#include "expression_help.h"
 #include "core/fractal_interface.h"
 
 
-const char* APP_VERSION = "v0.6.0";
+const char* APP_VERSION = "v0.8.0";
 
 static SDL_Window* g_window = nullptr;
 static SDL_Renderer* g_renderer = nullptr;
@@ -77,59 +81,154 @@ void ToggleFullscreen() {
     SDL_SetWindowFullscreen(g_window, g_isFullscreen);
 }
 
-void ResizeFractalTexture(int w, int h) {
-    if (w < 1 || h < 1) return;
-    if (w == g_currentTexW && h == g_currentTexH && g_pFractalTexture) return;
-    
-    if (g_pFractalTexture) SDL_DestroyTexture(g_pFractalTexture);
-    
-    // Using ABGR8888 to match the [R, G, B, A] packing order
-    g_pFractalTexture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, w, h);
-    g_currentTexW = w; 
-    g_currentTexH = h;
+bool ResizeFractalTexture(int w,int h){
+    if(w<1||h<1)return false;
+    if(w==g_currentTexW&&h==g_currentTexH&&g_pFractalTexture)return true;
+    auto* texture=SDL_CreateTexture(g_renderer,SDL_PIXELFORMAT_ABGR8888,SDL_TEXTUREACCESS_STREAMING,w,h);
+    if(!texture){g_runtime.setError(SDL_GetError());return false;}
+    if(g_pFractalTexture)SDL_DestroyTexture(g_pFractalTexture);
+    g_pFractalTexture=texture;g_currentTexW=w;g_currentTexH=h;return true;
 }
 
+static bool EditString(const char* label,std::string& value,size_t maxSize=1024){
+    std::vector<char> buffer(std::max(maxSize,value.size()+1),0);
+    std::copy(value.begin(),value.end(),buffer.begin());
+    if(ImGui::InputText(label,buffer.data(),buffer.size())){value=buffer.data();return true;}return false;
+}
+static bool EditExact(const char* label,AppState& s,std::string ExactSettings::*member,int index=-1,bool initialZ=false){
+    auto field=[&](AppState& st)->std::string&{
+        return index>=0?(initialZ?st.exact.z[index]:st.exact.c[index]):st.exact.*member;
+    };
+    struct Draft {std::string text;bool active=false;};
+    static std::unordered_map<ImGuiID,Draft> drafts;
+    auto& draft=drafts[ImGui::GetID(label)];
+    if(!draft.active)draft.text=field(s);
+    char buffer[4098]{};
+    if(draft.text.size()>=sizeof(buffer))draft.text.resize(sizeof(buffer)-1);
+    std::copy(draft.text.begin(),draft.text.end(),buffer);
+    bool enter=ImGui::InputText(label,buffer,sizeof(buffer),ImGuiInputTextFlags_EnterReturnsTrue);
+    draft.text=buffer;
+    draft.active=ImGui::IsItemActive();
+    if((enter||ImGui::IsItemDeactivatedAfterEdit())&&draft.text!=field(s)){
+        try{
+            if(draft.text.empty())throw std::invalid_argument("empty decimal");
+            AppState next=s;field(next)=draft.text;
+            syncExactApprox(next);validateExactState(next);
+            s=std::move(next);return true;
+        }catch(const std::exception& e){g_runtime.setError(std::string(label)+": "+e.what());draft.text=field(s);}
+    }
+    return false;
+}
+
+static bool DragNative(const char* label,AppState& s,double& value,std::string& exact){
+    double candidate=value;
+    if(!ImGui::DragScalar(label,ImGuiDataType_Double,&candidate,0.001f,nullptr,nullptr,"%.12g"))return false;
+    if(!std::isfinite(candidate)||(s.nativeBits==32&&std::abs(candidate)>std::numeric_limits<float>::max())){
+        g_runtime.setError(std::string(label)+": value outside selected native precision");return false;
+    }
+    value=candidate;exact.clear();return true;
+}
+static bool setResolution(AppState& s,int w,int h){
+    if(!validImageSize(w,h)){g_runtime.setError("Resolution exceeds 64 megapixels or 16384 pixels per side");return false;}
+    AppState next=s;next.renderWidth=w;next.renderHeight=h;next.renderResMultiplier=1;
+    try{validateExactState(next);}catch(const std::exception& e){g_runtime.setError(e.what());return false;}
+    s=std::move(next);return true;
+}
+static void normalizeLoadedResolution(AppState& s){
+    if(s.renderResMultiplier==1)return;
+    const int w=s.renderWidth*s.renderResMultiplier,h=s.renderHeight*s.renderResMultiplier;
+    if(validImageSize(w,h))setResolution(s,w,h);
+}
+static bool ResolutionControls(AppState& s){
+    const char* labels[]={"1:1","4:3","3:2","16:9","21:9","3:4","2:3","9:16","Custom"};
+    constexpr int aw[]={1,4,3,16,21,3,2,9},ah[]={1,3,2,9,9,4,3,16};
+    const char* heights[]={"180","360","480","720","1K (1080)","2K (1440)","4K (2160)","8K (4320)","Custom"};
+    constexpr int sizes[]={180,360,480,720,1080,1440,2160,4320};
+    int shortSide=std::min(s.renderWidth,s.renderHeight);
+    int ratio=8,res=8;
+    for(int i=0;i<8;++i){auto p=resolutionPreset(aw[i],ah[i],shortSide);if(p[0]==s.renderWidth&&p[1]==s.renderHeight){ratio=i;break;}}
+    for(int i=0;i<8;++i)if(shortSide==sizes[i])res=i;
+    static bool custom=false;
+    bool changed=false;
+    if(ImGui::Combo("Aspect ratio",&ratio,labels,9)){
+        custom=ratio==8;
+        if(!custom){auto p=resolutionPreset(aw[ratio],ah[ratio],shortSide);changed|=setResolution(s,p[0],p[1]);}
+    }
+    if(ImGui::Combo("Resolution",&res,heights,9)){
+        custom=res==8;
+        if(!custom){
+            auto p=ratio<8?resolutionPreset(aw[ratio],ah[ratio],sizes[res]):resolutionPreset(s.renderWidth,s.renderHeight,sizes[res]);
+            changed|=setResolution(s,p[0],p[1]);
+        }
+    }
+    ImGui::Checkbox("Exact dimensions",&custom);
+    if(custom){
+        int w=s.renderWidth,h=s.renderHeight;
+        bool edit=ImGui::InputInt("Width",&w,0,0,ImGuiInputTextFlags_EnterReturnsTrue);
+        edit|=ImGui::InputInt("Height",&h,0,0,ImGuiInputTextFlags_EnterReturnsTrue);
+        if(edit)changed|=setResolution(s,w,h);
+    }
+    ImGui::Text("%d x %d",s.renderWidth,s.renderHeight);
+    changed|=ImGui::SliderInt("Preview %",&s.previewPercent,5,100);
+    if(ImGui::TreeNode("Advanced camera aspect")){
+        bool use=s.aspectWidth>0;
+        AppState next=s;
+        bool edit=false;
+        if(ImGui::Checkbox("Override camera aspect",&use)){next.aspectWidth=use?s.renderWidth:0;next.aspectHeight=use?s.renderHeight:0;edit=true;}
+        if(use){
+            edit|=ImGui::InputInt("Aspect width",&next.aspectWidth,0,0,ImGuiInputTextFlags_EnterReturnsTrue);
+            edit|=ImGui::InputInt("Aspect height",&next.aspectHeight,0,0,ImGuiInputTextFlags_EnterReturnsTrue);
+        }
+        if(edit){try{if(use&&(next.aspectWidth<1||next.aspectWidth>16384||next.aspectHeight<1||next.aspectHeight>16384))throw std::invalid_argument("invalid camera aspect");validateExactState(next);s=std::move(next);changed=true;}catch(const std::exception& e){g_runtime.setError(e.what());}}
+        ImGui::TreePop();
+    }
+    return changed;
+}
+static bool StepSlider(const char* label,int& value,std::vector<int> levels,int maxValue=100000000){
+    for(int& v:levels)v=std::min(v,maxValue);
+    levels.push_back(value);
+    std::sort(levels.begin(),levels.end());
+    levels.erase(std::unique(levels.begin(),levels.end()),levels.end());
+    int index=int(std::lower_bound(levels.begin(),levels.end(),value)-levels.begin());
+    std::string display=value==0&&std::string(label)=="Chains"?"Per-pixel":std::to_string(value);
+    if(ImGui::SliderInt(label,&index,0,int(levels.size())-1,display.c_str(),ImGuiSliderFlags_AlwaysClamp|ImGuiSliderFlags_NoInput)){
+        value=levels[index];return true;
+    }
+    return false;
+}
 
 void AsyncRenderThread(std::vector<uint32_t> pO, std::vector<uint32_t> pL, int w, int h, AppState s) {
     g_runtime.isAsyncRendering = true;
 
-    // Resize the global async buffer to match requirements
-    size_t requiredSize = (size_t)(w * h + 8192) * 4;
-    if (g_runtime.asyncRgbaBuf.size() != requiredSize)
-        g_runtime.asyncRgbaBuf.resize(requiredSize);
-
-    // Setup math constants (copied from your main logic)
-    DefaultType sc = 4.0 / (h * s.zoom);
-    DefaultType xm = s.offsetX - (w * sc) / 2.0;
-    DefaultType ym = s.offsetY - (h * sc) / 2.0;
-    double cv[8] = { 0 }, zv[8] = { 0 }, d[1] = { 0 };
-    const int mode = s.mode;
-    for (int i = 0; i < mode; i++) {
-        cv[i] = (double)s.juliaC[i];
-        zv[i] = (double)s.zInit[i];
-    }
-
-    auto start = std::chrono::steady_clock::now();
-    // Heavy Math happens here (Main thread is now free to keep the UI alive!)
-    fractal(g_runtime.asyncRgbaBuf.data(), pO.data(), pL.data(), s.expressionBuffer,
-        (uint16_t)w, (uint16_t)h, (uint16_t)s.iterations, xm, ym, sc, sc, cv,
-        s.escapeRadius, s.fastMode, s.isJulia, s.showLake, s.ignore_it, g_runtime.renderStopFlag,
-        (int)pO.size(), (int)pL.size(), zv, d, 1, mode);
-    auto end = std::chrono::steady_clock::now();
-    double elapsed = std::chrono::duration<double, std::milli>(end - start).count();
-    bool wasStopped = g_runtime.renderStopFlag.load(std::memory_order_relaxed);
-
-    if (!wasStopped) {
-        state.texOffsetX = s.offsetX;
-        state.texOffsetY = s.offsetY;
-        state.texZoom = s.zoom;
-        state.texW = w;
-        state.texH = h;
-
-        g_runtime.lastGenTime = elapsed;
-        g_runtime.renderBufferReady = true;
-    }
-
+    auto start=std::chrono::steady_clock::now();
+    try{
+        if(w<=0||h<=0||w>16384||h>16384||uint64_t(w)*h>67108864)throw std::invalid_argument("invalid render size");
+        std::vector<uint8_t> rgba(size_t(w)*h*4);
+        std::vector<LightPixel> density;std::vector<FlameRGB> ifsDensity;DensityProposal proposal;
+        bool ref=s.render_type==RenderType::IFS&&s.orbit.ifsChains>0;
+        bool progressive=s.orbit.progressive && s.render_type!=RenderType::Normal;
+        int total=progressive?(ref?s.orbit.ifsChains:s.orbit.samples):1;
+        int completed=0,batch=ref?8192:1;
+        while(completed<total&&!g_runtime.renderStopFlag){
+            AppState pass=s;
+            if(progressive){if(ref){pass.orbit.ifsChains=std::min(batch,total-completed);pass.orbit.chainOffset=completed;}else{pass.orbit.samples=std::min(batch,total-completed);pass.orbit.sampleOffset=completed;}}
+            RenderImage(rgba.data(),pO,pL,w,h,pass,g_runtime.renderStopFlag,progressive?&density:nullptr,progressive?&ifsDensity:nullptr,&proposal);
+            if(g_runtime.renderStopFlag)break;
+            {
+                std::lock_guard lock(g_runtime.renderBufferMutex);
+                g_runtime.asyncRgbaBuf.swap(rgba);
+                g_runtime.renderedState=s;
+                g_runtime.renderedState.renderWidth=w;g_runtime.renderedState.renderHeight=h;
+                g_runtime.renderedState.renderResMultiplier=1;g_runtime.renderedState.previewPercent=100;
+                if(progressive){if(ref)g_runtime.renderedState.orbit.ifsChains=completed+pass.orbit.ifsChains;else g_runtime.renderedState.orbit.samples=completed+pass.orbit.samples;}
+                g_runtime.renderedW=w;g_runtime.renderedH=h;
+                g_runtime.lastGenTime=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+                g_runtime.renderBufferReady=true;
+            }
+            rgba.resize(size_t(w)*h*4);
+            completed+=progressive?(ref?pass.orbit.ifsChains:pass.orbit.samples):1;batch=std::min(batch*2,100000000);
+        }
+    }catch(const std::exception& e){g_runtime.setError(e.what());}
     g_runtime.isAsyncRendering = false;
 }
 
@@ -143,6 +242,7 @@ void CleanupAndExit() {
         g_runtime.renderThread.join(); 
     }
 
+    if(g_runtime.saveThread.joinable())g_runtime.saveThread.join();
     // 3. Now destroy everything in order
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
@@ -176,7 +276,7 @@ static int ExpressionFilter(ImGuiInputTextCallbackData* data)
             c == '[' || c == ']' ||
             c == ',' || c == '.' ||
             c == '<' || c == '>' ||
-            c == '=' || c == '&')
+            c == '=' || c == '&' || c == '|' || c == '!' || c == '?' || c == ':')
         return 0; // accept
 
     return 1; // reject
@@ -193,7 +293,7 @@ static int ExpressionFilter(ImGuiInputTextCallbackData* data)
 
 
 
-int main(int, char**) {
+int main(int, char** argv) {
     std::signal(SIGINT, SignalHandler);  // Catch Ctrl+C
     std::signal(SIGTERM, SignalHandler); // Catch termination
 
@@ -218,8 +318,9 @@ int main(int, char**) {
     ImGui_ImplSDLRenderer3_Init(g_renderer);
     SetupCyberpunkStyle();
 
-    const std::string img_folder = "./images/";
-    const std::string jsonFolder = "./jsons/";
+    const auto resources=octo_paths::resourceRoot(octo_paths::executableDir(argv[0]));
+    const std::string img_folder = (resources/"images").string();
+    const std::string jsonFolder = (resources/"jsons").string();
 
     try {
         if (!std::filesystem::exists(img_folder)) {
@@ -261,6 +362,9 @@ int main(int, char**) {
     static uint64_t g_NotificationExpireTime = 0;
 
     bool done = false;
+    AppState displayedState;
+    std::vector<uint8_t> displayedPixels;
+    bool hasDisplayed=false;
     while (!done) {
         if (g_SignalExitRequested) done = true;
         uint64_t frameStart = SDL_GetTicks();
@@ -279,7 +383,7 @@ int main(int, char**) {
                     float dropX = event.drop.x;
                     float dropY = event.drop.y;
 
-                    bool droppedOnGUI = state.showGUI && (dropX >= state.renderWidth) && (dropY > state.winHeight * 0.4f);
+                    bool droppedOnGUI = state.showGUI && (dropX >= std::max(1,state.winWidth-state.guiWidth)) && (dropY > state.winHeight * 0.4f);
 
                     if (droppedOnGUI) {
                         if (ApplyPaletteExtraction(state, droppedPath)) {
@@ -305,6 +409,8 @@ int main(int, char**) {
                         }
 
                         if (loadInputState(state, droppedPath)) {
+                            if(state.exact.fractionBits)state.exact=exactValues(state);
+                            normalizeLoadedResolution(state);
                             size_t lastSlash = droppedPath.find_last_of("/\\");
                             std::string filename = (lastSlash == std::string::npos)
                                 ? droppedPath
@@ -328,12 +434,12 @@ int main(int, char**) {
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
-        if (ImGui::IsKeyPressed(ImGuiKey_Tab)) { state.showGUI = !state.showGUI; if (state.realtimeExpression) state.needsRender = true; }
+        if (!io.WantTextInput && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId) && ImGui::IsKeyPressed(ImGuiKey_Tab)) { state.showGUI = !state.showGUI; if (state.realtimeExpression) state.needsRender = true; }
         if (ImGui::IsKeyPressed(ImGuiKey_F11)) ToggleFullscreen();
-        if (ImGui::IsKeyPressed(ImGuiKey_Enter)||ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) state.needsRender = true;
+        if (!io.WantTextInput && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId) && (ImGui::IsKeyPressed(ImGuiKey_Enter)||ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) state.needsRender = true;
 
         bool ctrl = ImGui::GetIO().KeyCtrl;
-        if (!g_runtime.saveTask.active && ctrl && ImGui::IsKeyPressed(ImGuiKey_S)) {
+        if (!io.WantTextInput && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId) && !g_runtime.saveTask.active && ctrl && ImGui::IsKeyPressed(ImGuiKey_S)) {
             g_runtime.saveTask.active = true;
 
             g_runtime.renderStopFlag.store(true, std::memory_order_relaxed);
@@ -354,25 +460,12 @@ int main(int, char**) {
                 state.renderHeight * state.renderResMultiplier,
                 state,
                 std::ref(g_runtime),
-                fractal, img_folder
+                img_folder
             );
         }
         SDL_GetWindowSize(g_window, &state.winWidth, &state.winHeight);
 
-        state.renderWidth = state.showGUI ? (state.winWidth - state.guiWidth) : state.winWidth;
-        if (state.renderWidth < 1) state.renderWidth = 1;
-        
-        state.renderHeight = state.winHeight;
-        if (state.renderHeight < 1) state.renderHeight = 1;
-        
-        size_t pixelCount = (size_t)state.renderWidth * state.renderHeight;
-        size_t requiredRgba = (pixelCount + 8192) * 4;
-
-        if (rgbaBuf.size() != requiredRgba) {
-            rgbaBuf.resize(requiredRgba);
-            if (state.realtimeExpression) state.needsRender = true;
-        }
-
+        const int viewW=std::max(1,state.winWidth-(state.showGUI?state.guiWidth:0)),viewH=std::max(1,state.winHeight);
 
         // Buttons file handling
         PendingAction action = g_pendingAction.load(std::memory_order_acquire);
@@ -392,6 +485,8 @@ int main(int, char**) {
             // --- Branch based on which button was clicked ---
             if (action == PendingAction::LoadState) {
                 if (loadInputState(state, selectedPath)) {
+                    if(state.exact.fractionBits)state.exact=exactValues(state);
+                            normalizeLoadedResolution(state);
                     size_t lastSlash = selectedPath.find_last_of("/\\");
                     std::string filename = (lastSlash == std::string::npos)
                         ? selectedPath
@@ -421,58 +516,52 @@ int main(int, char**) {
 
 
 
-        bool mouseInRender = io.MousePos.x >= 0 && io.MousePos.x < state.renderWidth && io.MousePos.y >= 0 && io.MousePos.y < state.renderHeight;
+        const double imageAspect=double(state.renderWidth)/state.renderHeight;
+        const double fitW=std::min(double(viewW),viewH*imageAspect),fitH=fitW/imageAspect;
+        const double fitX=(viewW-fitW)*.5,fitY=(viewH-fitH)*.5;
+        const double u=(io.MousePos.x-fitX)/fitW,v=(io.MousePos.y-fitY)/fitH;
+        const double aspect=cameraAspect(state);
+        bool mouseInRender=u>=0&&u<1&&v>=0&&v<1;
         bool isFocused = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS);
         bool interacting = false;
-
         if (mouseInRender && !io.WantCaptureMouse && isFocused && !g_runtime.saveTask.active) {
-            if (ImGui::IsMouseDown(0)) {
-                DefaultType s = 4.0 / (state.renderHeight * state.zoom);
-                state.offsetX -= io.MouseDelta.x * s; 
-                state.offsetY -= io.MouseDelta.y * s;
-                g_runtime.lastInteractionTime = ImGui::GetTime(); 
-                interacting = true; 
-                if (state.realtimeExpression) state.needsRender = true;
+            if (ImGui::IsMouseDown(0) && (io.MouseDelta.x!=0 || io.MouseDelta.y!=0)) {
+                double dx=io.MouseDelta.x/fitW,dy=io.MouseDelta.y/fitH;
+                if(state.exact.fractionBits){try{moveExactCamera(state,dx,dy,0,0,1);}catch(const std::exception& e){g_runtime.setError(e.what());}}
+                else{double h=4/state.zoom;state.offsetX-=dx*h*aspect;state.offsetY-=dy*h;state.exact.x.clear();state.exact.y.clear();}
+                interacting=true;
             }
             if (io.MouseWheel != 0.0f) {
-                DefaultType s = 4.0 / (state.renderHeight * state.zoom);
-                DefaultType mx = state.offsetX - (state.renderWidth * s) / 2.0 + io.MousePos.x * s;
-                DefaultType my = state.offsetY - (state.renderHeight * s) / 2.0 + io.MousePos.y * s;
-                state.zoom *= (io.MouseWheel > 0 ? 1.15 : 0.87);
-                if (state.zoom < 1e-15) state.zoom = 1e-15; 
-                DefaultType ns = 4.0 / (state.renderHeight * state.zoom);
-                state.offsetX = mx - io.MousePos.x * ns + (state.renderWidth * ns) / 2.0;
-                state.offsetY = my - io.MousePos.y * ns + (state.renderHeight * ns) / 2.0;
-                g_runtime.lastInteractionTime = ImGui::GetTime(); 
-                interacting = true; 
-                if (state.realtimeExpression) state.needsRender = true;
+                double factor=io.MouseWheel>0?1.15:0.87;
+                if(state.exact.fractionBits){try{moveExactCamera(state,0,0,u,v,factor);}catch(const std::exception& e){g_runtime.setError(e.what());}}
+                else{double h=4/state.zoom;state.zoom=std::clamp(state.zoom*factor,1e-15,1e300);double nh=4/state.zoom;
+                    state.offsetX+=(u-.5)*(h-nh)*aspect;state.offsetY+=(v-.5)*(h-nh);state.exact.x.clear();state.exact.y.clear();state.exact.zoom.clear();}
+                interacting=true;
             }
-            if (interacting) {
-                g_runtime.renderStopFlag.store(true, std::memory_order_relaxed);
-            }
+            if(interacting){g_runtime.lastInteractionTime=ImGui::GetTime();if(state.realtimeExpression)state.needsRender=true;g_runtime.renderStopFlag=true;}
         }
 
+        if (auto error=g_runtime.takeError();!error.empty()){fprintf(stderr,"UI error: %s\n",error.c_str());g_NotificationText=error;g_NotificationExpireTime=SDL_GetTicks()+6000;}
         if (g_runtime.renderBufferReady) {
-            ResizeFractalTexture(state.texW, state.texH);
-
-            SDL_UpdateTexture(
-                g_pFractalTexture,
-                nullptr,
-                g_runtime.asyncRgbaBuf.data(),
-                state.texW * 4
-            );
-
-            g_runtime.renderBufferReady = false;
-            // state.needsRender = false;
+            std::lock_guard lock(g_runtime.renderBufferMutex);
+            if(ResizeFractalTexture(g_runtime.renderedW,g_runtime.renderedH)){
+                if(SDL_UpdateTexture(g_pFractalTexture,nullptr,g_runtime.asyncRgbaBuf.data(),g_runtime.renderedW*4)){
+                    displayedState=g_runtime.renderedState;
+                    displayedPixels=std::move(g_runtime.asyncRgbaBuf);hasDisplayed=true;
+                }else g_runtime.setError(SDL_GetError());
+            }
+            g_runtime.renderBufferReady=false;
         }
         // Safe cleanup of finished save thread
-        if (g_runtime.saveTask.active && g_runtime.saveThread.joinable()) {
-            // Only join if the save thread has actually finished its work
-            if (!g_runtime.saveTask.active.load(std::memory_order_relaxed)) {
-                g_runtime.saveThread.join();
+        if(!g_runtime.saveTask.active&&g_runtime.saveThread.joinable()){
+            g_runtime.saveThread.join();
+            if(!g_runtime.saveTask.filename.empty()){
+                g_NotificationText="Saved "+std::filesystem::path(g_runtime.saveTask.filename).filename().string();
+                g_NotificationExpireTime=SDL_GetTicks()+3500;g_runtime.saveTask.filename.clear();
             }
         }
 
+        if(state.needsRender && g_runtime.isAsyncRendering)g_runtime.renderStopFlag.store(true);
         // 2. Trigger a new background render if needed and thread is idle
         bool debounceTimeout = (ImGui::GetTime() - g_runtime.lastInteractionTime > 0.25);
         if (state.needsRender && !interacting && debounceTimeout && !g_runtime.isAsyncRendering && !g_runtime.saveTask.active) {
@@ -484,58 +573,54 @@ int main(int, char**) {
             state.needsRender = false;
             g_runtime.renderStopFlag.store(false, std::memory_order_relaxed);
 
-            g_runtime.renderThread = std::thread(
-                AsyncRenderThread,
-                palOut, palLake,
-                state.renderWidth,
-                state.renderHeight,
-                state
-            );
+            g_runtime.isAsyncRendering=true;
+            int pw=std::max(1,state.renderWidth*state.previewPercent/100),ph=std::max(1,state.renderHeight*state.previewPercent/100);
+            AppState snapshot=state;
+            if(!snapshot.aspectWidth){snapshot.aspectWidth=state.renderWidth;snapshot.aspectHeight=state.renderHeight;}
+            try{g_runtime.renderThread=std::thread(AsyncRenderThread,palOut,palLake,pw,ph,snapshot);}
+            catch(const std::exception& e){g_runtime.isAsyncRendering=false;g_runtime.setError(e.what());}
         }
 
-        if (g_pFractalTexture) {
-            // 1. Current camera pixel size
-            DefaultType cs = 4.0 / (state.renderHeight * state.zoom);
-            // 2. Current camera top-left in world units
-            DefaultType cx = state.offsetX - (state.renderWidth * cs) / 2.0;
-            DefaultType cy = state.offsetY - (state.renderHeight * cs) / 2.0;
-
-            // 3. The texture's pixel size (when it was rendered)
-            DefaultType ts = 4.0 / (state.texH * state.texZoom);
-            // 4. The texture's top-left in world units
-            DefaultType tx = state.texOffsetX - (state.texW * ts) / 2.0;
-            DefaultType ty = state.texOffsetY - (state.texH * ts) / 2.0;
-
-            // 5. Map the texture's world position to the current screen's pixel position
-            float px0 = (float)((tx - cx) / cs);
-            float py0 = (float)((ty - cy) / cs);
-            float px1 = (float)((tx + state.texW * ts - cx) / cs);
-            float py1 = (float)((ty + state.texH * ts - cy) / cs);
-
-            // Draw the image transformed to the current view
-            ImGui::GetBackgroundDrawList()->AddImage(
-                (ImTextureID)(intptr_t)g_pFractalTexture, 
-                ImVec2(px0, py0), 
-                ImVec2(px1, py1)
-            );
+        if(g_pFractalTexture&&hasDisplayed){
+            try{
+                auto r=relativeImageRect(state,displayedState);
+                if(std::all_of(r.begin(),r.end(),[](double x){return std::isfinite(x);})&&r[0]<1&&r[1]<1&&r[2]>0&&r[3]>0&&r[2]>r[0]&&r[3]>r[1]){
+                    double x0=std::max(0.,r[0]),y0=std::max(0.,r[1]),x1=std::min(1.,r[2]),y1=std::min(1.,r[3]);
+                    ImGui::GetBackgroundDrawList()->AddImage((ImTextureID)(intptr_t)g_pFractalTexture,
+                        ImVec2(fitX+x0*fitW,fitY+y0*fitH),ImVec2(fitX+x1*fitW,fitY+y1*fitH),
+                        ImVec2((x0-r[0])/(r[2]-r[0]),(y0-r[1])/(r[3]-r[1])),
+                        ImVec2((x1-r[0])/(r[2]-r[0]),(y1-r[1])/(r[3]-r[1])));
+                }
+            }catch(...){} // A stale texture may be outside the new camera's range.
         }
 
-        if (mouseInRender && isFocused && !interacting) {
-            DefaultType s = 4.0 / (state.renderHeight * state.zoom);
-            DefaultType cx = (state.offsetX - (state.renderWidth * s)/2.0) + io.MousePos.x * s;
-            DefaultType cy = -((state.offsetY - (state.renderHeight * s)/2.0) + io.MousePos.y * s);
-            char xb[64], yb[64], zb[64];
-            snprintf(xb, 64, "X: %.8f", (double)cx); snprintf(yb, 64, "Y: %.8fi", (double)cy);
-            snprintf(zb, 64, state.zoom < 1e-3 ? "Z: %.4ex" : "Z: %.4fx", (double)state.zoom);
-            ImDrawList* d = ImGui::GetForegroundDrawList();
-            d->AddRectFilled(ImVec2(8, state.renderHeight-40), ImVec2(500, state.renderHeight-8), IM_COL32(5,5,10,200), 4);
-            d->AddText(ImVec2(16, state.renderHeight-32), IM_COL32(0,255,200,255), xb);
-            d->AddText(ImVec2(180, state.renderHeight-32), IM_COL32(0,255,200,255), yb);
-            d->AddText(ImVec2(360, state.renderHeight-32), IM_COL32(0,255,200,255), zb);
+        if(mouseInRender&&isFocused&&!interacting&&!io.WantCaptureMouse){
+            try{
+                std::string x,y,z;
+                if(state.exact.fractionBits){
+                    ExactCameraView view(state);
+                    auto px=view.x+view.w*FixedCamera::fromDouble(u-.5),py=view.y+view.h*FixedCamera::fromDouble(v-.5);
+                    if(!FixedCamera::error){
+                        int digits=std::clamp(int(std::ceil(std::log10(state.zoom)))+5,8,512);
+                        x=compactCoordinate(px.str(),digits);y=compactCoordinate(py.str(),digits);
+                        {char buf[32];std::snprintf(buf,sizeof(buf),"%.6g",state.zoom);z=buf;}
+                    }
+                }else{
+                    const double h=4/state.zoom;
+                    x=decimalDouble(state.offsetX+(u-.5)*h*aspect);y=decimalDouble(state.offsetY+(v-.5)*h);z=decimalDouble(state.zoom);
+                }
+                if(!x.empty()){
+                    std::string line="X: "+x+"   Y: "+y+"   Zoom: "+z;
+                    auto* d=ImGui::GetBackgroundDrawList();auto size=ImGui::CalcTextSize(line.c_str());
+                    d->PushClipRect(ImVec2(0,0),ImVec2(viewW,viewH),true);
+                    d->AddRectFilled(ImVec2(8,viewH-size.y-16),ImVec2(24+size.x,viewH-4),IM_COL32(5,5,10,200),4);
+                    d->AddText(ImVec2(16,viewH-size.y-10),IM_COL32(0,255,200,255),line.c_str());d->PopClipRect();
+                }
+            }catch(...){}
         }
 
         {
-            ImDrawList* d = ImGui::GetForegroundDrawList();
+            ImDrawList* d = ImGui::GetBackgroundDrawList();
 
             char buf[64];
             double tmpp = g_runtime.lastGenTime;
@@ -550,7 +635,7 @@ int main(int, char**) {
 
             float pad = 10.0f;
             ImVec2 pos = ImVec2(
-                state.renderWidth - textSize.x - pad * 2,
+                viewW - textSize.x - pad * 2,
                 pad
             );
 
@@ -568,7 +653,7 @@ int main(int, char**) {
             );
         }
         if (!g_NotificationText.empty() && SDL_GetTicks() < g_NotificationExpireTime) {
-            ImDrawList* d = ImGui::GetForegroundDrawList();
+            ImDrawList* d = ImGui::GetBackgroundDrawList();
             ImVec2 textSize = ImGui::CalcTextSize(g_NotificationText.c_str());
             
             float pad = 10.0f;
@@ -627,20 +712,20 @@ int main(int, char**) {
         }
 
         if (state.showGUI && !g_runtime.saveTask.active) {
-            ImGui::SetNextWindowPos(ImVec2((float)state.renderWidth, 0));
+            ImGui::SetNextWindowPos(ImVec2((float)viewW, 0));
             ImGui::SetNextWindowSize(ImVec2((float)state.guiWidth, (float)state.winHeight));
             ImGui::Begin("CONSOLE", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoTitleBar);
             ImGui::TextColored(ImVec4(0.9f, 0.0f, 0.4f, 1.0f), "FRACTAL VIEWER %s", APP_VERSION);
             
             ImGui::Separator();
 
-            float footerHeight = 100.0f;
+            float footerHeight = 112.0f;
             ImGui::BeginChild("##scroll", ImVec2(0, -footerHeight), true);
 
             float bw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
             if (ImGui::Button("RESET VIEW", ImVec2(bw, 30))) state.ResetView();
             ImGui::SameLine();
-            if (ImGui::Button("RESET ALL", ImVec2(bw, 30))) state.ResetAll();
+            if (ImGui::Button("RESET ALL", ImVec2(bw, 30))) {state.ResetAll();regenPalettes();g_runtime.renderStopFlag=true;}
             if (ImGui::Button("SAVE JSON", ImVec2(bw, 30))) {
                 std::string jsonPath =
                     MakeTimestampFilename(jsonFolder, "state", "json");
@@ -665,6 +750,15 @@ int main(int, char**) {
                     false
                 );
             }
+            if(ImGui::BeginCombo("Preset","Load preset...")){
+                const char* names[]={"Mandelbrot","Julia","Light Flame","Light Flame (world)","Buddhabrot","Buddhabrot (adaptive)","IFS","IFS + Flame dynamics","Fixed deep zoom","Fixed precision proof"};
+                const char* paths[]={"mandelbrot","julia","flame-light","flame-light-world","buddhabrot","buddhabrot-adaptive","ifs","ifs-flame-dynamics","deep-zoom","precision-proof"};
+                for(int i=0;i<IM_ARRAYSIZE(names);++i)if(ImGui::Selectable(names[i])){
+                    if(loadInputState(state,octo_paths::presetPath(resources,paths[i]).string())){regenPalettes();g_runtime.renderStopFlag=true;state.needsRender=true;}
+                    else g_runtime.setError("Could not load preset; check the presets directory next to OctoFractalis");
+                }
+                ImGui::EndCombo();
+            }
             if (ImGui::CollapsingHeader("ENGINE", ImGuiTreeNodeFlags_DefaultOpen)) {
                 bool changed = false;
                 static const char* modes[] = {
@@ -683,51 +777,140 @@ int main(int, char**) {
 
                     for (int i = state.mode; i < 8; i++) {
                         state.juliaC[i] = 0.0f;
-                        state.zInit[i] = 0.0f;
+                        state.zInit[i] = 0.0f;state.exact.c[i].clear();state.exact.z[i].clear();
                     }
 
                     state.needsRender = true;
                 }
-                if (ImGui::InputText(
-                        "Expression",
-                        state.expressionBuffer,
-                        256,
-                        ImGuiInputTextFlags_CallbackCharFilter,
-                        ExpressionFilter))
-                {
-                    changed = true;
+                int algorithm=int(state.render_type);
+                const char* algorithms[]={"Escape time","Flame (light)","Buddhabrot","IFS"};
+                if(ImGui::Combo("Algorithm",&algorithm,algorithms,4)){if(algorithm==3&&state.exact.fractionBits){algorithm=int(state.render_type);g_runtime.setError("IFS needs FP32 or FP64");}else state.render_type=RenderType(algorithm);state.orbit.burnIn=std::min(state.orbit.burnIn,state.iterations-1);changed=true;}
+                int precision=state.exact.fractionBits==128?2:state.exact.fractionBits==256?3:state.exact.fractionBits==512?4:state.nativeBits==32?0:1;
+                const char* precisions[]={"FP32","FP64","Fixed 128","Fixed 256","Fixed 512"};
+                if(ImGui::Combo("Precision",&precision,precisions,5)){
+                    try{
+                        AppState next=state;
+                        if(precision>=2&&next.render_type==RenderType::IFS)throw std::invalid_argument("IFS needs FP32 or FP64");
+                        if(precision>=2){next.exact=exactValues(next);next.exact.fractionBits=precision==2?128:precision==3?256:512;validateExactState(next);}
+                        else{
+                            syncExactApprox(next);next.exact.fractionBits=0;next.nativeBits=precision==0?32:64;
+                            if(precision==0)for(int i=0;i<next.mode;++i)
+                                if(std::abs(next.juliaC[i])>std::numeric_limits<float>::max()||std::abs(next.zInit[i])>std::numeric_limits<float>::max())throw std::invalid_argument("constants exceed FP32 range");
+                        }
+                        state=std::move(next);changed=true;
+                    }catch(const std::exception& e){g_runtime.setError(e.what());}
                 }
-                if (ImGui::InputInt(
-                    "Iterations",
-                    &state.iterations,
-                    1,
-                    64
-                )) {
-                    state.iterations = std::clamp(
-                        state.iterations,
-                        1,
-                        4096
-                    );
-
-                    changed = true;
+                if(ImGui::Button("Expression reference"))ImGui::OpenPopup("Expression reference");
+                if(ImGui::BeginPopup("Expression reference",ImGuiWindowFlags_AlwaysAutoResize)){
+                    ImGui::TextUnformatted("Expression reference");ImGui::SameLine();
+                    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),ImGui::GetWindowWidth()-35));
+                    if(ImGui::SmallButton("X")||ImGui::IsKeyPressed(ImGuiKey_Escape))ImGui::CloseCurrentPopup();
+                    ImGui::BeginChild("reference",ImVec2(float(std::max(200,std::min(550,state.winWidth-64))),float(std::max(120,std::min(460,state.winHeight-100)))),true);
+                    ImGui::PushTextWrapPos(0);ImGui::TextUnformatted(OCTO_EXPRESSION_HELP);ImGui::PopTextWrapPos();
+                    ImGui::EndChild();ImGui::EndPopup();
                 }
-                if (ImGui::DragFloat("Escape", &state.escapeRadius, 0.1f, 0.1f, 256.0f)) changed = true;
-                if (ImGui::Checkbox("Julia", &state.isJulia)) changed = true;
-                if (ImGui::Checkbox("Fast", &state.fastMode))  changed = true;
-
+                for(int i=0;i<((algorithm==1||algorithm==3)?4:1);++i){std::string l="Expression "+std::to_string(i+1);if(EditString(l.c_str(),state.expressionStorage[i],MAX_EXPR_SIZE))changed=true;}
+                const bool ifs=algorithm==3,densityMode=algorithm!=0;
+                const bool usesEscape=algorithm==0||algorithm==2;
+                if(densityMode)changed|=ImGui::Checkbox("Progressive preview",&state.orbit.progressive);
+                if(ifs){
+                    changed|=ImGui::Checkbox("Flame dynamics",&state.orbit.ifsFlameDynamics);
+                    if(ImGui::IsItemHovered())ImGui::SetTooltip("Off: sample initial Z with fixed C. On: sample C with fixed initial Z.");
+                }else changed|=ImGui::Checkbox("Julia",&state.isJulia);
+                if(algorithm==0||algorithm==1)changed|=ImGui::Checkbox("Fast mode",&state.fastMode);
+                if(ImGui::InputInt("Iterations",&state.iterations,1,64)){
+                    state.iterations=std::clamp(state.iterations,1,65535);
+                    state.orbit.burnIn=std::min(state.orbit.burnIn,state.iterations-1);changed=true;
+                }
+                if(usesEscape){
+                    if(state.exact.fractionBits)changed|=EditExact("Escape radius",state,&ExactSettings::radius);
+                    else{
+                        const double escapeMin=0.1,escapeMax=256.0;double radius=state.escapeRadius;
+                        if(ImGui::DragScalar("Escape radius",ImGuiDataType_Double,&radius,0.1f,&escapeMin,&escapeMax,"%.6g")){
+                            if(std::isfinite(radius)&&radius>0){state.escapeRadius=radius;state.exact.radius.clear();changed=true;}
+                            else g_runtime.setError("Escape radius must be positive and finite");
+                        }
+                    }
+                }
+                if(densityMode){
+                    ImGui::Separator();
+                    if(ifs)changed|=StepSlider("Chains",state.orbit.ifsChains,{2048,8192,32768,131072,524288,2097152,8388608,33554432});
+                    if(!ifs||state.orbit.ifsChains==0)changed|=StepSlider("Samples / pixel",state.orbit.samples,{1,2,4,8,16,32,64,128});
+                    changed|=StepSlider("Burn-in",state.orbit.burnIn,{0,1,2,4,8,16,32,64,128,256,512,1024,state.iterations-1},state.iterations-1);
+                    const char* domains[]={"Viewport","World","Adaptive world"};
+                    if(ifs)changed|=ImGui::Combo("Seed domain",&state.orbit.ifsSampling,domains,3);
+                    else if(algorithm==1){
+                        int domain=state.orbit.lightWorldSample?1:0;
+                        if(ImGui::Combo("Seed domain",&domain,domains,2)){state.orbit.lightWorldSample=domain==1;changed=true;}
+                    }else{
+                        int domain=state.orbit.viewportSample?0:(!state.exact.fractionBits&&state.orbit.adaptiveBuddha?2:1);
+                        if(ImGui::Combo("Seed domain",&domain,domains,state.exact.fractionBits?2:3)){
+                            state.orbit.viewportSample=domain==0;state.orbit.adaptiveBuddha=domain==2;changed=true;
+                        }
+                    }
+                    if(ifs){
+                        const char* colors[]={"Structural","Orbit","Hybrid"};
+                        changed|=ImGui::Combo("Color",&state.orbit.ifsColor,colors,3);
+                        if(ImGui::IsItemHovered())ImGui::SetTooltip("Structural: transform identity. Orbit: trajectory. Hybrid: both. With one transform, choose Orbit for varying color.");
+                    }
+                    if(ifs&&ImGui::TreeNode("Transform options")){
+                        for(int i=0;i<4;++i)if(!state.expressionStorage[i].empty()){
+                            ImGui::PushID(i);ImGui::Text("Transform %d",i+1);
+                            double weight=state.orbit.ifsWeights[i];
+                            if(ImGui::InputDouble("Weight",&weight,0.1,1,"%.4g")&&std::isfinite(weight)&&weight>=0){state.orbit.ifsWeights[i]=weight;changed=true;}
+                            {
+                                bool automatic=state.orbit.ifsColors[i]<0;
+                                if(ImGui::Checkbox("Automatic color",&automatic)){state.orbit.ifsColors[i]=automatic?-1:.5;changed=true;}
+                                if(!automatic){float c=float(state.orbit.ifsColors[i]);if(ImGui::SliderFloat("Color index",&c,0,1)){state.orbit.ifsColors[i]=c;changed=true;}}
+                            }
+                            ImGui::PopID();
+                        }
+                        changed|=EditString("Final transform",state.orbit.ifsFinal,MAX_EXPR_SIZE);
+                        if(ImGui::IsItemHovered())ImGui::SetTooltip("Optional plot-only expression; does not change the next orbit point.");
+                        ImGui::TreePop();
+                    }
+                    if(ImGui::TreeNode("Appearance")){
+                        const char* filtersIFS[]={"None","Soft","Adaptive"};
+                        const char* filtersLight[]={"None","Soft","Strong"};
+                        changed|=ImGui::Combo("Density filter",&state.orbit.filter,ifs?filtersIFS:filtersLight,3);
+                        float gamma=float(state.orbit.gamma),exposure=float(state.orbit.exposure);
+                        if(ImGui::SliderFloat("Gamma",&gamma,0.1f,3.0f)){state.orbit.gamma=gamma;changed=true;}
+                        if(ImGui::SliderFloat("Exposure",&exposure,0.1f,5.0f)){state.orbit.exposure=exposure;changed=true;}
+                        if(ifs){
+                            changed|=ImGui::Checkbox("Peak normalization",&state.orbit.ifsPeakTone);
+                            if(ImGui::IsItemHovered())ImGui::SetTooltip("Normalize to the brightest density instead of a percentile; disables vibrancy.");
+                            if(!state.orbit.ifsPeakTone){
+                                float white=100*state.orbit.whitePercentile,vibrancy=state.orbit.vibrancy;
+                                if(ImGui::SliderFloat("White percentile",&white,50,100,"%.2f%%")){state.orbit.whitePercentile=white/100;changed=true;}
+                                if(ImGui::SliderFloat("Vibrancy",&vibrancy,0,1)){state.orbit.vibrancy=vibrancy;changed=true;}
+                            }
+                        }
+                        ImGui::TreePop();
+                    }
+                    changed|=ImGui::InputScalar("Seed",ImGuiDataType_U32,&state.orbit.seed);
+                }
+                if(state.exact.fractionBits&&ImGui::TreeNode("Exact camera")){
+                    changed|=EditExact("Center X",state,&ExactSettings::x);
+                    changed|=EditExact("Center Y",state,&ExactSettings::y);
+                    changed|=EditExact("Zoom",state,&ExactSettings::zoom);
+                    ImGui::TreePop();
+                }
                 // Only trigger render on param change if realtime is ON
                 if (changed && state.realtimeExpression) state.needsRender = true;
 
                 ImGui::Separator();
                 ImGui::Checkbox("Real-time Update", &state.realtimeExpression);
+                #ifdef _OPENMP
+                if(ImGui::InputInt("CPU threads",&state.cpuThreads,1,2))state.cpuThreads=std::clamp(state.cpuThreads,0,std::max(1,omp_get_num_procs()));
+                if(ImGui::IsItemHovered())ImGui::SetTooltip("0 = automatic. Applies to the next render.");
+                #endif
+                if(g_runtime.isAsyncRendering){
+                    if(ImGui::Button("STOP PREVIEW",ImVec2(-1,0))){state.needsRender=false;g_runtime.renderStopFlag=true;}
+                }else if(ImGui::Button("RENDER PREVIEW",ImVec2(-1,0)))state.needsRender=true;
+            }
 
-                if (!state.realtimeExpression) {
-                    ImGui::SameLine();
-                    // The RUN button always triggers a render
-                    if (ImGui::Button("RUN", ImVec2(ImGui::GetContentRegionAvail().x, 0))) {
-                        state.needsRender = true;
-                    }
-                }
+            if(ImGui::CollapsingHeader("RESOLUTION")){
+                if(ResolutionControls(state))state.needsRender=true;
             }
 
             const char* labels[] = {
@@ -736,28 +919,29 @@ int main(int, char**) {
 
             if (ImGui::CollapsingHeader("CONSTANTS")) {
                 bool changed = false;
+                bool fixedC=state.render_type==RenderType::IFS?state.orbit.ifsUsesFixedC():state.isJulia;
 
                 // --- C ---
                 ImGui::TextUnformatted("Constant (C)");
                 ImGui::Separator();
 
-                if (state.isJulia) {
+                if (fixedC) {
                     // Julia: full C is editable
                     for (int i = 0; i < state.mode; i++) {
                         char l[32];
                         snprintf(l, sizeof(l), "C.%s", labels[i]);
-                        if (ImGui::DragFloat(l, &state.juliaC[i], 0.001f))
-                            changed = true;
+                        if(state.exact.fractionBits){changed|=EditExact(l,state,nullptr,i,false);}
+                        else if(DragNative(l,state,state.juliaC[i],state.exact.c[i])){state.exact.c[i].clear();changed=true;}
                     }
                 } else {
                     // Mandelbrot: only higher dimensions are editable
-                    ImGui::TextDisabled("C.real and C.i come from pixel position");
+                    ImGui::TextDisabled("C.real and C.i come from sample position");
 
                     for (int i = 2; i < state.mode; i++) {
                         char l[32];
                         snprintf(l, sizeof(l), "C.%s", labels[i]);
-                        if (ImGui::DragFloat(l, &state.juliaC[i], 0.001f))
-                            changed = true;
+                        if(state.exact.fractionBits){changed|=EditExact(l,state,nullptr,i,false);}
+                        else if(DragNative(l,state,state.juliaC[i],state.exact.c[i])){state.exact.c[i].clear();changed=true;}
                     }
                 }
 
@@ -767,23 +951,23 @@ int main(int, char**) {
                 ImGui::TextUnformatted("Initial Z");
                 ImGui::Separator();
 
-                if (state.isJulia) {
+                if (fixedC) {
                     // Julia: only higher dimensions editable
-                    ImGui::TextDisabled("Z.real and Z.i come from pixel position");
+                    ImGui::TextDisabled("Z.real and Z.i come from sample position");
 
                     for (int i = 2; i < state.mode; i++) {
                         char l[32];
                         snprintf(l, sizeof(l), "Z.%s", labels[i]);
-                        if (ImGui::DragFloat(l, &state.zInit[i], 0.001f))
-                            changed = true;
+                        if(state.exact.fractionBits){changed|=EditExact(l,state,nullptr,i,true);}
+                        else if(DragNative(l,state,state.zInit[i],state.exact.z[i])){state.exact.z[i].clear();changed=true;}
                     }
                 } else {
                     // Mandelbrot: full Z editable
                     for (int i = 0; i < state.mode; i++) {
                         char l[32];
                         snprintf(l, sizeof(l), "Z.%s", labels[i]);
-                        if (ImGui::DragFloat(l, &state.zInit[i], 0.001f))
-                            changed = true;
+                        if(state.exact.fractionBits){changed|=EditExact(l,state,nullptr,i,true);}
+                        else if(DragNative(l,state,state.zInit[i],state.exact.z[i])){state.exact.z[i].clear();changed=true;}
                     }
                 }
 
@@ -794,8 +978,8 @@ int main(int, char**) {
         if (ImGui::CollapsingHeader("PALETTE", ImGuiTreeNodeFlags_DefaultOpen)) {
             bool palette_changed = false;
 
-            if (ImGui::Checkbox("Lake", &state.showLake)) palette_changed = true;
-            if (ImGui::Checkbox("Ignore Iter", &state.ignore_it)) palette_changed = true;
+            if (state.render_type==RenderType::Normal&&ImGui::Checkbox("Lake", &state.showLake)) palette_changed = true;
+            if (state.render_type==RenderType::Normal&&ImGui::Checkbox("Ignore Iter", &state.ignore_it)) palette_changed = true;
 
             static const char* gradItems[] = {
                 "None",
@@ -838,6 +1022,7 @@ int main(int, char**) {
                 palette_changed = true;
             }
 
+            if(state.render_type==RenderType::Normal){
             int lakeIdx = gradToIndex(state.lakeGradCount);
 
             ImGui::SetNextItemWidth(120);
@@ -852,6 +1037,7 @@ int main(int, char**) {
                 palette_changed = true;
             }
 
+            }
             static const char* paletteSeedItems[] = {
                 " Off","  2 ","  3 ","  4 ","  5 ","  6 ","  7 ","  8 ",
                 "  9 ","  10","  11","  12","  13","  14","  15","  16",
@@ -875,6 +1061,7 @@ int main(int, char**) {
                     0 : outSeedCombo + 1;
             }
 
+            if(state.render_type==RenderType::Normal){
             int lakeSeedCombo =
                 state.paletteSeedLake <= 1 ?
                 0 : state.paletteSeedLake - 1;
@@ -891,6 +1078,7 @@ int main(int, char**) {
                     0 : lakeSeedCombo + 1;
             }
 
+            }
             ImGui::TextDisabled(
                 "Drop or select image here to extract palette"
             );
@@ -966,6 +1154,7 @@ int main(int, char**) {
 
             ImGui::Spacing();
 
+            if(state.render_type==RenderType::Normal){
             ImGui::Text("Lake Seeds");
             ImGui::SameLine();
 
@@ -1021,8 +1210,9 @@ int main(int, char**) {
 
             ImGui::Spacing();
 
+            }
+            if(palette_changed)regenPalettes();
             if (palette_changed && state.realtimeExpression) {
-                regenPalettes();
                 g_runtime.renderStopFlag.store(true, std::memory_order_relaxed);
                 state.needsRender = true;
             }
@@ -1033,7 +1223,22 @@ int main(int, char**) {
             ImGui::Separator();
             float bw_footer = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
 
-            ImGui::SliderInt("Export Scale", &state.renderResMultiplier, 1, 10);
+            ImGui::Text("Export: %d x %d",state.renderWidth*state.renderResMultiplier,state.renderHeight*state.renderResMultiplier);
+            ImGui::BeginDisabled(!hasDisplayed);
+            if(ImGui::Button("SAVE PREVIEW",ImVec2(-1,24))&&hasDisplayed){
+                if(g_runtime.saveThread.joinable())g_runtime.saveThread.join();
+                g_runtime.saveTask.active=true;g_runtime.saveStopFlag=false;
+                g_runtime.saveThread=std::thread([pixels=displayedPixels,snapshot=displayedState,img_folder](){
+                    try{
+                        auto file=MakeTimestampFilename(img_folder);
+                        if(!save_png_with_json(file,pixels,snapshot.renderWidth,snapshot.renderHeight,SaveState(snapshot,file)))throw std::runtime_error("preview PNG save failed");
+                        g_runtime.saveTask.filename=file;
+                    }catch(const std::exception& e){g_runtime.setError(e.what());}
+                    g_runtime.saveTask.active=false;
+                });
+            }
+            ImGui::EndDisabled();
+            if(hasDisplayed&&ImGui::IsItemHovered())ImGui::SetTooltip("Save displayed %d x %d image, with its original parameters",displayedState.renderWidth,displayedState.renderHeight);
 
             if (ImGui::Button("SAVE PNG", ImVec2(bw_footer, 40))) {
                 if (!g_runtime.saveTask.active) {
@@ -1057,7 +1262,7 @@ int main(int, char**) {
                         state.renderHeight * state.renderResMultiplier,
                         state,
                         std::ref(g_runtime),
-                        fractal, img_folder
+                        img_folder
                     );
                 }
             }

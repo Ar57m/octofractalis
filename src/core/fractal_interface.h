@@ -13,7 +13,9 @@
 #include <atomic>
 
 #ifndef USE_CUDA
+    #ifdef _OPENMP
     #include <omp.h>
+    #endif
 
     #include "core/parser.h"
 #endif
@@ -64,19 +66,26 @@
 
 #ifndef USE_CUDA
 
-inline void update_output(uint8_t* output, const uint32_t* array_top_colors_outside, const uint32_t* array_top_colors_lake, const DefaultType temp,
+inline void update_output(uint8_t* output, const uint32_t* array_top_colors_outside, const uint32_t* array_top_colors_lake, const double temp,
                 const uint16_t width, const uint16_t iteration, const uint16_t x, const uint16_t y,
                 const bool& not_escaped, const int top_colors_outside, const int top_colors_lake, const bool lake, const bool lya) {
 
-    const uint32_t index = (y * width + x) * 4;
+    const size_t index = (size_t(y) * width + x) * 4;
     uint32_t it = 0;
+    if(std::isnan(temp)||temp<0){output[index]=255;output[index+1]=0;output[index+2]=255;output[index+3]=255;return;}
+    const auto colorPosition=[&](double offset,int last){
+        if(last<=0)return 0u;
+        double f=std::isinf(temp)?1.0:double(temp)/(double(temp)+offset);
+        if(!std::isfinite(f))f=0;
+        return static_cast<unsigned>(std::clamp(std::round(f*last),0.0,double(last)));
+    };
     
     if (not_escaped) {
-        it = lake ? array_top_colors_lake[static_cast<uint32_t>(my_round((temp / (temp + 1.0)) * top_colors_lake))] : array_top_colors_lake[0];
+        it = lake ? array_top_colors_lake[colorPosition(1.0,top_colors_lake)] : array_top_colors_lake[0];
     } else if (lya) {
-        it = array_top_colors_outside[static_cast<uint32_t>((my_round((temp / (temp + top_colors_outside / 10.0)) * top_colors_outside)))];
+        it = array_top_colors_outside[colorPosition(top_colors_outside / 10.0,top_colors_outside)];
     } else {
-        it = array_top_colors_outside[iteration % top_colors_outside];
+        it = array_top_colors_outside[iteration % std::max(1,top_colors_outside)];
     }
 
     output[index]     = static_cast<uint8_t>((it >> 16) & 0xFF); // R
@@ -89,43 +98,46 @@ inline void update_output(uint8_t* output, const uint32_t* array_top_colors_outs
 
 
 
-template <int Dim>
+template <int Dim,class T=DefaultType>
 inline void setHypercomplexValues(
     bool juliaset,
-    Hypercomplex<Dim>& c,
-    Hypercomplex<Dim>& z,
+    Hypercomplex<Dim,T>& c,
+    Hypercomplex<Dim,T>& z,
     const double* juliaset_c,
-    DefaultType real_part,
-    DefaultType imag_part,
+    double real_part,
+    double imag_part,
     const double* z_initial)
 {
-    // Helper to copy from double array to Hypercomplex<Dim> components
-    auto setFromDoubleArray = [](Hypercomplex<Dim>& h, const double* src) {
-        for (int i = 0; i < Dim; ++i)  // max 8 components
-            h.v[i] = static_cast<DefaultType>(src[i]);
-    };
-
     if (juliaset) {
-        // c is constant from juliaset_c, z uses (real_part, imag_part) + extra from z_initial
-        setFromDoubleArray(c, juliaset_c);
+        for (int i = 0; i < Dim; ++i) {
+            c.v[i] = static_cast<T>(juliaset_c[i]);
+        }
+        
         z.v[0] = real_part;
         z.v[1] = imag_part;
-        for (int i = 2; i < Dim; ++i)
-            z.v[i] = static_cast<DefaultType>(z_initial[i]);
+        for (int i = 2; i < Dim; ++i) {
+            z.v[i] = static_cast<T>(z_initial[i]);
+        }
     } else {
-        // c uses (real_part, imag_part) + extra from juliaset_c[2..]
         c.v[0] = real_part;
         c.v[1] = imag_part;
-        for (int i = 2; i < Dim; ++i)
-            c.v[i] = static_cast<DefaultType>(juliaset_c[i]);
+        for (int i = 2; i < Dim; ++i) {
+            c.v[i] = static_cast<T>(juliaset_c[i]);
+        }
 
-        // z is fully initialised from z_initial
-        setFromDoubleArray(z, z_initial);
+        for (int i = 0; i < Dim; ++i) {
+            z.v[i] = static_cast<T>(z_initial[i]);
+        }
     }
 }
 
 
-template <int Dim>
+
+
+
+#include "orbit_density.h"
+
+template <int Dim,class T=DefaultType>
 inline void runFractalCPU(
     uint8_t* output,
     const uint32_t* array_top_colors_outside,
@@ -143,7 +155,7 @@ inline void runFractalCPU(
     double* input_array,
     uint32_t array_size)
 {
-    using H = Hypercomplex<Dim>;
+    using H = Hypercomplex<Dim,T>;
 
     // Constants
     H pi(3.14159265358979323846);
@@ -153,7 +165,7 @@ inline void runFractalCPU(
     // Pre‑parse the expression (outside parallel region)
     // Variables that are updated per pixel: z, c, it, x, y
     // We'll point to dummy values during parse (nullptr), then rebind per thread.
-    VariableEntry<Dim> baseVarEntries[] = {
+    VariableEntry<Dim,H> baseVarEntries[] = {
         {"z",   nullptr},
         {"c",   nullptr},
         {"phi", const_cast<H*>(&phi)},
@@ -170,15 +182,13 @@ inline void runFractalCPU(
     };
     const size_t numArrays = sizeof(arrEntries) / sizeof(arrEntries[0]);
 
-    Parser<Dim> parser(exp, exp_size, baseVarEntries, numVars, arrEntries, numArrays);
+    Parser<Dim,H> parser(exp, exp_size, baseVarEntries, numVars, arrEntries, numArrays);
     parser.parse();
-    const Instruction<Dim>* globalBytecode = parser.getBytecode();
+    const Instruction<Dim,H>* globalBytecode = parser.getBytecode();
     const size_t bytecodeSize = parser.getBytecodeSize();
 
     if (bytecodeSize == 0) {
-        printf("Error: empty bytecode from expression: %s\n", exp);
-        fflush(stdout);
-        return;
+        throw std::invalid_argument("invalid escape expression");
     }
 
     // Outer Loop: Rows (y) - Optimized for OpenMP and cache locality
@@ -191,9 +201,9 @@ inline void runFractalCPU(
         H z, c, last_it_z;
         H it_quat(0.0);
         H x_quat(0.0);
-        H y_quat(static_cast<DefaultType>(y));
+        H y_quat(static_cast<T>(y));
 
-        VariableEntry<Dim> threadVarEntries[] = {
+        VariableEntry<Dim,H> threadVarEntries[] = {
             {"z",   &z},
             {"c",   &c},
             {"phi", const_cast<H*>(&phi)},
@@ -206,39 +216,46 @@ inline void runFractalCPU(
 
         // Inner Loop: Columns (x) - Continuous memory writing
         for (int x = 0; x < width; ++x) {
-            x_quat = H(static_cast<DefaultType>(x));
+            x_quat = H(static_cast<T>(x));
 
-            setHypercomplexValues<Dim>(juliaset, c, z, juliaset_c,
+            setHypercomplexValues<Dim,T>(juliaset, c, z, juliaset_c,
                                     xmin + x * dx,
                                     ymin + y * dy,
                                     z_initial);
 
             uint16_t iteration = 0;
-            DefaultType magSq = 0.0;
-            bool escaped = false;
+            T magSq = 0.0;
+            bool escaped = false, invalid = false;
 
-            while (!escaped && iteration < max_iter) {
-                it_quat = H(static_cast<DefaultType>(iteration));
+
+            while (!escaped && iteration < max_iter && !stopFlag.load(std::memory_order_relaxed)) {
+                it_quat = H(static_cast<T>(iteration));
                 
                 evaluateBytecode(last_it_z, globalBytecode, bytecodeSize,
                               threadVarEntries, arrEntries);
 
-                if (fast_mode && last_it_z == z) break;
-
+                bool same=fast_mode && std::equal(last_it_z.v,last_it_z.v+Dim,z.v);
                 z = last_it_z;
                 H::mag_squared(magSq, z);
                 ++iteration;
-                escaped = (magSq >= escape_radius);
+                if(!std::isfinite(magSq)&&!z.finite()){invalid=true;break;}
+                escaped=z.escapedRadius(escape_radius,magSq);
+                if(same)break;
             }
 
             update_output(output, array_top_colors_outside, array_top_colors_lake,
-                        my_sqrt(magSq), width,
+                        invalid?H::invalidValue():(!std::isfinite(magSq)||magSq<std::numeric_limits<T>::min()?H::mag(z):my_sqrt(magSq)), width,
                         iteration, x, y, ignore_it ? true : !escaped,
                         top_colors_outside, top_colors_lake, lake, false);
         }
     }
 }
 #endif
+
+
+
+
+
 
 
 #ifdef _WIN32
@@ -261,7 +278,7 @@ inline void runFractalCPU(
 
 
 extern "C" {
-    // Old cuda stuff my try to mess with it again much later
+    // Old cuda stuff may try to mess with it again much later
     void fractal_kernel_call(uint8_t* output, const int* array_top_colors_outside,
         const int* array_top_colors_lake, const char* exp, const size_t exp_size,
         const uint16_t width, const uint16_t height, const uint16_t max_iter,
@@ -277,9 +294,7 @@ extern "C" {
         const double* z_initial, const DefaultType newton_epsilon, double* input_array, const uint32_t array_size);
 
 
-
-
-    EXPORT void fractal(uint8_t* output,
+    EXPORT inline void fractal(uint8_t* output,
         const uint32_t* array_top_colors_outside,
         const uint32_t* array_top_colors_lake,
         const char* exp,
@@ -300,7 +315,10 @@ extern "C" {
     {
         
         if (escape_radius == 0.0) escape_radius = 2.0;
+        if(!std::isfinite(escape_radius)||escape_radius<0)throw std::invalid_argument("invalid escape radius");
+#ifdef USE_CUDA
         escape_radius *= escape_radius;
+#endif
         top_colors_outside -= 1;
         top_colors_lake -= 1;
 
@@ -311,6 +329,7 @@ extern "C" {
             // --- GPU Implementation ---
             fractal_kernel_call(output, array_top_colors_outside, array_top_colors_lake, exp, exp_size, width, height, max_iter, xmin, ymin, dx, dy, juliaset_c, escape_radius, fast_mode, juliaset, lake, top_colors_outside, top_colors_lake, z_initial, input_array, array_size);
         #else
+
 
         // Dispatch based on dimension
         switch (mode) {
@@ -347,7 +366,7 @@ extern "C" {
     }
 
 
-    EXPORT void newton(uint8_t* output, const int* array_top_colors_outside, const int* array_top_colors_lake, const char* exp,
+    EXPORT inline void newton(uint8_t* output, const int* array_top_colors_outside, const int* array_top_colors_lake, const char* exp,
                     const uint16_t width, const uint16_t height, const uint16_t max_iter,
                     const double xmin, const double xmax, const double ymin,
                     const double ymax, const double* juliaset_c,

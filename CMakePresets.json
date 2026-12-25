@@ -1,0 +1,60 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "release",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "OCTO_UI": "ON"
+      }
+    },
+    {
+      "name": "cli",
+      "binaryDir": "${sourceDir}/build/cli",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "OCTO_UI": "OFF",
+        "OCTO_CALCULATOR": "ON"
+      }
+    },
+    {
+      "name": "test",
+      "binaryDir": "${sourceDir}/build/test",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "OCTO_UI": "OFF",
+        "OCTO_TESTS": "ON",
+        "OCTO_CLI": "ON",
+        "OCTO_CALCULATOR": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "configuration": "Release"
+    },
+    {
+      "name": "cli",
+      "configurePreset": "cli",
+      "configuration": "Release"
+    },
+    {
+      "name": "test",
+      "configurePreset": "test",
+      "configuration": "Release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "test",
+      "configurePreset": "test",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

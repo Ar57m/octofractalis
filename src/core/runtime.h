@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <vector>
 #include <string>
+#include <mutex>
+#include "app_state.h"
 
 struct SaveTask {
     std::atomic<bool> active{false};
@@ -20,6 +22,13 @@ struct RuntimeState {
     std::atomic<bool> renderBufferReady{false};
 
     std::vector<uint8_t> asyncRgbaBuf;
+    AppState renderedState;
+    int renderedW=1, renderedH=1;
+    std::mutex errorMutex,renderBufferMutex;
+    std::string renderError;
+    void setError(const std::string& e){std::lock_guard lock(errorMutex);renderError=e;}
+    std::string takeError(){std::lock_guard lock(errorMutex);std::string e; e.swap(renderError);return e;}
+
 
     SaveTask saveTask;
 

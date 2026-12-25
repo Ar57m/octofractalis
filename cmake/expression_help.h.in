@@ -1,0 +1,2 @@
+#pragma once
+inline constexpr const char* OCTO_EXPRESSION_HELP=R"OCTODOC(@OCTO_HELP@)OCTODOC";

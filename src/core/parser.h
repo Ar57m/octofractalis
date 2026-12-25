@@ -2,6 +2,11 @@
 
 
 #include <cstdio>
+#include <cstring>
+#include <cctype>
+#include "core/geometry.h"
+#include <charconv>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <algorithm>
@@ -61,60 +66,17 @@ public:
         return (c > 47 && c < 58);
     }
 
-    HOST_DEVICE static DefaultType my_atof(const char* str) {
-        int sign = 1;
-        if (*str == '-') {
-            sign = -1;
-            str++;
-        } else if (*str == '+') {
-            str++;
+    template<class T>
+    static T my_atof(const char* str) {
+        T result{};
+        auto end=str+std::strlen(str);
+        auto parsed=std::from_chars(str,end,result,std::chars_format::general);
+        if(parsed.ec==std::errc()&&parsed.ptr==end)return result;
+        if(parsed.ec==std::errc::result_out_of_range){
+            // Resolve underflow separately from overflow; preserve representable subnormals.
+            return static_cast<T>(std::strtold(str,nullptr));
         }
-
-        DefaultType result = 0.0;
-
-        while (*str >= '0' && *str <= '9') {
-            result = result * 10.0 + (*str - '0');
-            str++;
-        }
-
-        if (*str == '.') {
-            str++;
-            DefaultType fraction = 0.0;
-            DefaultType divisor = 10.0;
-            while (*str >= '0' && *str <= '9') {
-                fraction += (*str - '0') / divisor;
-                divisor *= 10.0;
-                str++;
-            }
-            result += fraction;
-        }
-
-        if (*str == 'e' || *str == 'E') {
-            str++;
-            int expSign = 1;
-            if (*str == '-') {
-                expSign = -1;
-                str++;
-            } else if (*str == '+') {
-                str++;
-            }
-            int exponent = 0;
-            while (*str >= '0' && *str <= '9') {
-                exponent = exponent * 10 + (*str - '0');
-                str++;
-            }
-            DefaultType expMultiplier = 1.0;
-            for (int i = 0; i < exponent; i++) {
-                expMultiplier *= 10.0;
-            }
-            if (expSign == -1) {
-                result = result / expMultiplier;
-            } else {
-                result = result * expMultiplier;
-            }
-        }
-
-        return sign * result;
+        return std::numeric_limits<T>::quiet_NaN();
     }
 
     HOST_DEVICE inline static constexpr bool isIdentifierChar(const char c) {
@@ -143,60 +105,6 @@ public:
         return !str[h] ? 5381 : (str2int(str, h + 1) * 33) ^ static_cast<unsigned int>(str[h]);
     }
 };
-
-constexpr unsigned int H_SQRT  = ExprTools::str2int("sqrt");
-constexpr unsigned int H_LOG   = ExprTools::str2int("log");
-constexpr unsigned int H_LOGN  = ExprTools::str2int("logn");
-constexpr unsigned int H_EXP   = ExprTools::str2int("exp");
-
-constexpr unsigned int H_SIN   = ExprTools::str2int("sin");
-constexpr unsigned int H_COS   = ExprTools::str2int("cos");
-constexpr unsigned int H_TAN   = ExprTools::str2int("tan");
-
-constexpr unsigned int H_SINH  = ExprTools::str2int("sinh");
-constexpr unsigned int H_COSH  = ExprTools::str2int("cosh");
-constexpr unsigned int H_TANH  = ExprTools::str2int("tanh");
-
-constexpr unsigned int H_ARG   = ExprTools::str2int("arg");
-constexpr unsigned int H_CONJ  = ExprTools::str2int("conj");
-constexpr unsigned int H_MAG   = ExprTools::str2int("mag");
-constexpr unsigned int H_ABS   = ExprTools::str2int("abs");
-
-constexpr unsigned int H_RE    = ExprTools::str2int("re");
-constexpr unsigned int H_IM    = ExprTools::str2int("im");
-constexpr unsigned int H_I     = ExprTools::str2int("i");
-constexpr unsigned int H_J     = ExprTools::str2int("j");
-constexpr unsigned int H_K     = ExprTools::str2int("k");
-
-constexpr unsigned int H_L     = ExprTools::str2int("l");
-constexpr unsigned int H_M     = ExprTools::str2int("m");
-constexpr unsigned int H_N     = ExprTools::str2int("n");
-constexpr unsigned int H_O     = ExprTools::str2int("o");
-
-constexpr unsigned int H_ROUND = ExprTools::str2int("round");
-constexpr unsigned int H_SIGN  = ExprTools::str2int("sign");
-constexpr unsigned int H_GAMMA = ExprTools::str2int("gamma");
-constexpr unsigned int H_ZETA  = ExprTools::str2int("zeta");
-constexpr unsigned int H_AIRY  = ExprTools::str2int("airy");
-
-constexpr unsigned int H_POW   = ExprTools::str2int("pow");
-constexpr unsigned int H_ROOT  = ExprTools::str2int("root");
-constexpr unsigned int H_MAX   = ExprTools::str2int("max");
-constexpr unsigned int H_MIN   = ExprTools::str2int("min");
-constexpr unsigned int H_DOT   = ExprTools::str2int("dot");
-
-// constexpr unsigned int H_CIRCLE   = ExprTools::str2int("circle");
-// constexpr unsigned int H_RECT     = ExprTools::str2int("rect");
-// constexpr unsigned int H_TRIANGLE = ExprTools::str2int("triangle");
-
-constexpr unsigned int H_IF    = ExprTools::str2int("if");
-constexpr unsigned int H_RAND  = ExprTools::str2int("rand");
-constexpr unsigned int H_SPIN  = ExprTools::str2int("spin");
-// constexpr unsigned int H_ROT   = ExprTools::str2int("rotation");
-// constexpr unsigned int H_ELL   = ExprTools::str2int("ellipsoid");
-// constexpr unsigned int H_LINE  = ExprTools::str2int("line");
-constexpr unsigned int H_LERP  = ExprTools::str2int("lerp");
-
 
 // -------------------------------------------------------------------------
 // BYTECODE AND INSTRUCTION DEFINITIONS
@@ -288,35 +196,39 @@ enum OpCode : uint8_t {
     OP_ELLIPSOID,
     OP_LINE,
     OP_LERP,
+    OP_MIX,
+    OP_COMPONENT_MIX,
     OP_RAND,
 
+    OP_NE, OP_LE, OP_GE, OP_NOT, OP_BOOL, OP_JUMP, OP_JUMP_FALSE, OP_JUMP_TRUE, OP_SEGMENT, OP_DISTANCE,
     OP_ERROR
 };
 
-template <int Dim>
+inline Geometry geometryOperation(OpCode op){
+    switch(op){case OP_LINE:return Geometry::Line;case OP_SEGMENT:return Geometry::Segment;case OP_CIRCLE:return Geometry::Circle;case OP_RECT:return Geometry::Rect;case OP_ELLIPSOID:return Geometry::Ellipsoid;default:return Geometry::Distance;}
+}
+template <int Dim, typename H = Hypercomplex<Dim>>
 struct alignas(16) Instruction {
     OpCode op;
     uint8_t out;
     uint8_t in1;
     uint8_t in2;
     uint8_t in3;
+    uint8_t in4;
 
-    union Data {
-        Hypercomplex<Dim> constant;
-        uint32_t varIndex;
-        uint32_t arrayIndex;
-
-        HOST_DEVICE Data() {}
-        HOST_DEVICE ~Data() {}
+    struct Data {
+        H constant{};
+        uint32_t varIndex = 0;
+        uint32_t arrayIndex = 0;
     } data;
 
-    HOST_DEVICE Instruction() : op(OP_ERROR), out(0), in1(0), in2(0), in3(0), data() {}
+    HOST_DEVICE Instruction() : op(OP_ERROR), out(0), in1(0), in2(0), in3(0), in4(0), data() {}
 
     HOST_DEVICE Instruction(const Instruction& other)
-        : op(other.op), out(other.out), in1(other.in1), in2(other.in2), in3(other.in3)
+        : op(other.op), out(other.out), in1(other.in1), in2(other.in2), in3(other.in3), in4(other.in4)
     {
         if (op == OP_CONSTANT) data.constant = other.data.constant;
-        else data.varIndex = other.data.varIndex;
+        else { data.varIndex = other.data.varIndex; data.arrayIndex = other.data.arrayIndex; }
     }
 
     HOST_DEVICE Instruction& operator=(const Instruction& other) {
@@ -326,18 +238,19 @@ struct alignas(16) Instruction {
             in1 = other.in1;
             in2 = other.in2;
             in3 = other.in3;
+            in4 = other.in4;
 
             if (op == OP_CONSTANT) data.constant = other.data.constant;
-            else data.varIndex = other.data.varIndex;
+            else { data.varIndex = other.data.varIndex; data.arrayIndex = other.data.arrayIndex; }
         }
         return *this;
     }
 };
 
-template <int Dim>
+template <int Dim, typename H = Hypercomplex<Dim>>
 struct VariableEntry {
     const char* name;
-    Hypercomplex<Dim>* value;
+    H* value;
 };
 
 struct ArrayEntry {
@@ -346,9 +259,9 @@ struct ArrayEntry {
     uint32_t size;
 };
 
-template <int Dim>
+template <int Dim, typename H = Hypercomplex<Dim>>
 HOST_DEVICE inline int findVariableIndex(const char* name,
-                                  const VariableEntry<Dim>* varEntries,
+                                  const VariableEntry<Dim, H>* varEntries,
                                   size_t numVars) {
     for (size_t i = 0; i < numVars; ++i) {
         if (ExprTools::my_strcmp(varEntries[i].name, name) == 0)
@@ -365,45 +278,93 @@ HOST_DEVICE inline int findArrayIndex(const char* name, const ArrayEntry* arrEnt
     return -1;
 }
 
-template <int Dim>
+template <int Dim, typename H = Hypercomplex<Dim>>
 class Parser {
 public:
+
+    HOST_DEVICE Parser()
+        : expr_size(0), pos(0),
+          varEntries(nullptr), numVars(0),
+          arrEntries(nullptr), numArrays(0),
+          bytecode_size(0), vsp(0), hasError(false)
+    {
+        expr[0] = '\0';
+    } 
+    
     HOST_DEVICE Parser(const char* expr, size_t expr_size,
-        const VariableEntry<Dim>* vars, size_t numVars,
+        const VariableEntry<Dim, H>* vars, size_t numVars,
         const ArrayEntry* arrays, size_t numArrays)
         : expr_size(expr_size), pos(0),
           varEntries(vars), numVars(numVars),
           arrEntries(arrays), numArrays(numArrays),
           bytecode_size(0), vsp(0)
     {
-        size_t i = 0;
-        for (; i < expr_size && i < MAX_EXPR_SIZE - 1; i++)
-            this->expr[i] = expr[i];
-        this->expr[i] = '\0';
+        size_t i=0;
+        for(size_t j=0;j<expr_size;++j){
+            unsigned char ch=expr[j];
+            if(std::isspace(ch))continue;
+            if(i>=MAX_EXPR_SIZE-1){tooLong=true;break;}
+            this->expr[i++]=char(ch);
+        }
+        this->expr[i]='\0';this->expr_size=i;
+    }
+    
+    HOST_DEVICE Parser& operator=(const Parser& other) {
+        if (this != &other) {
+            expr_size = other.expr_size;
+            pos = other.pos;
+            hasError = other.hasError;tooLong=other.tooLong;hasBranches=other.hasBranches;
+            varEntries = other.varEntries;
+            numVars = other.numVars;
+            arrEntries = other.arrEntries;
+            numArrays = other.numArrays;
+            bytecode_size = other.bytecode_size;
+            vsp = other.vsp;
+
+            size_t i = 0;
+            for (; i < expr_size && i < MAX_EXPR_SIZE - 1; i++) {
+                this->expr[i] = other.expr[i];
+            }
+            this->expr[i] = '\0';
+
+            for (size_t j = 0; j < bytecode_size; j++) {
+                this->bytecode[j] = other.bytecode[j];
+            }
+        }
+        return *this;
     }
 
-    HOST_DEVICE void parse() { parseExpression(); optimize(); }
+    HOST_DEVICE Parser(const Parser& other) {
+        *this = other;
+    } 
+    
+    HOST_DEVICE void parse(bool optimized=true) {
+        if(tooLong){bytecode_size=0;return;}
+        pos=0;vsp=0;bytecode_size=0;hasError=false;hasBranches=false;
+        try{parseExpression();}catch(const std::exception&){hasError=true;}
+        if(pos!=expr_size||vsp!=1)hasError=true;
+        if(hasError)bytecode_size=0;else if(optimized&&!hasBranches)optimize();
+    }
 
-    HOST_DEVICE const Instruction<Dim>* getBytecode() const { return bytecode; }
+    HOST_DEVICE const Instruction<Dim, H>* getBytecode() const { return bytecode; }
     HOST_DEVICE size_t getBytecodeSize() const { return bytecode_size; }
 
 private:
     char expr[MAX_EXPR_SIZE];
     size_t expr_size;
     size_t pos;
-    bool hasError = false;
-    const VariableEntry<Dim>* varEntries;
+    bool hasError = false,tooLong=false,hasBranches=false;
+    const VariableEntry<Dim, H>* varEntries;
     size_t numVars;
 
     const ArrayEntry* arrEntries;
     size_t numArrays;
 
-    Instruction<Dim> bytecode[MAX_EXPR_SIZE];
+    Instruction<Dim, H> bytecode[MAX_EXPR_SIZE];
     size_t bytecode_size;
     uint8_t vsp;
 
-    const char* varNames[10] = {"z","c","it","v","p","f","dif","dx","dy","dz"};
-    const char* oVarNames[5] = {"pi","e","phi","x","y"};
+
 
     static constexpr unsigned int H_SQRT  = ExprTools::str2int("sqrt");
     static constexpr unsigned int H_LOG   = ExprTools::str2int("log");
@@ -446,17 +407,17 @@ private:
     static constexpr unsigned int H_MIN   = ExprTools::str2int("min");
     static constexpr unsigned int H_DOT   = ExprTools::str2int("dot");
 
-    // static constexpr unsigned int H_ELL   = ExprTools::str2int("ellipsoid");
-    // static constexpr unsigned int H_CIRCLE   = ExprTools::str2int("circle");
-    // static constexpr unsigned int H_RECT     = ExprTools::str2int("rect");
-    // static constexpr unsigned int H_TRIANGLE = ExprTools::str2int("triangle");
-    // static constexpr unsigned int H_LINE  = ExprTools::str2int("line");
+    static constexpr unsigned int H_ELL=ExprTools::str2int("ellipsoid"), H_CIRCLE=ExprTools::str2int("circle"),
+        H_RECT=ExprTools::str2int("rect"), H_LINE=ExprTools::str2int("line"),
+        H_SEGMENT=ExprTools::str2int("segment"), H_DISTANCE=ExprTools::str2int("distance");
 
     static constexpr unsigned int H_IF    = ExprTools::str2int("if");
     static constexpr unsigned int H_RAND  = ExprTools::str2int("rand");
     static constexpr unsigned int H_SPIN  = ExprTools::str2int("spin");
     static constexpr unsigned int H_ROT   = ExprTools::str2int("rotation");
     static constexpr unsigned int H_LERP  = ExprTools::str2int("lerp");
+    static constexpr unsigned int H_MIX=ExprTools::str2int("mix");
+    static constexpr unsigned int H_COMPONENT_MIX=ExprTools::str2int("componentmix");
 
 
 
@@ -509,7 +470,7 @@ private:
         } else { hasError = true; }
     }
 
-    HOST_DEVICE void emitConstant(const Hypercomplex<Dim>& v) {
+    HOST_DEVICE void emitConstant(const H& v) {
         if (canEmit() && vsp < MAX_REGISTERS) {
             auto& b = bytecode[bytecode_size++];
             b.op = OP_CONSTANT;
@@ -544,13 +505,13 @@ private:
         if (bytecode_size < 2) return;
     
         for (size_t i = 0; i < bytecode_size - 1; ++i) {
-            Instruction<Dim>& current = bytecode[i];
+            Instruction<Dim, H>& current = bytecode[i];
     
             // MUL + ADD → MUL_ADD
             if (current.op == OP_MUL && i + 1 < bytecode_size &&
                 bytecode[i + 1].op == OP_ADD)
             {
-                Instruction<Dim>& next = bytecode[i + 1];
+                Instruction<Dim, H>& next = bytecode[i + 1];
     
                 uint8_t regC = 0;
                 bool canCombine = false;
@@ -579,15 +540,15 @@ private:
     
             // MUL + LOAD_VAR + ADD → MUL_ADD
             if (current.op == OP_MUL && i + 2 < bytecode_size) {
-                Instruction<Dim>& load = bytecode[i + 1];
-                Instruction<Dim>& add  = bytecode[i + 2];
+                Instruction<Dim, H>& load = bytecode[i + 1];
+                Instruction<Dim, H>& add  = bytecode[i + 2];
     
                 if (load.op == OP_LOAD_VAR && add.op == OP_ADD) {
                     bool canCombine =
                         (add.in1 == current.out && add.in2 == load.out) ||
                         (add.in2 == current.out && add.in1 == load.out);
     
-                    if (canCombine) {
+                    if (canCombine && ((load.out != current.in1 && load.out != current.in2) || load.out+1<MAX_REGISTERS)) {
                         uint8_t safeReg =
                             (load.out == current.in1 || load.out == current.in2)
                             ? load.out + 1
@@ -617,44 +578,73 @@ private:
 
 
 
-    HOST_DEVICE void parseExpression() {
+    bool match(const char* token){
+        size_t n=std::strlen(token);
+        if(pos+n>expr_size||std::memcmp(expr+pos,token,n)!=0)return false;
+        pos+=n;return true;
+    }
+    size_t jump(OpCode op,uint8_t reg=0){
+        hasBranches=true;
+        if(!canEmit()){hasError=true;return MAX_EXPR_SIZE;}
+        size_t at=bytecode_size++;
+        auto& b=bytecode[at];b.op=op;b.in1=reg;b.out=reg;b.data.varIndex=0;
+        return at;
+    }
+    void patch(size_t at){if(at<MAX_EXPR_SIZE)bytecode[at].data.varIndex=uint32_t(bytecode_size);}
+    void parseExpression(){
+        parseOr();
+        if(!hasError&&match("?")){
+            uint8_t base=vsp-1;
+            auto no=jump(OP_JUMP_FALSE,base);
+            --vsp;parseExpression();
+            if(!match(":")){hasError=true;return;}
+            auto end=jump(OP_JUMP);patch(no);
+            vsp=base;parseExpression();patch(end);
+        }
+    }
+    void parseOr(){
+        parseAnd();
+        while(!hasError&&match("||")){
+            emitUnary(OP_BOOL);auto end=jump(OP_JUMP_TRUE,vsp-1);
+            --vsp;parseAnd();emitUnary(OP_BOOL);patch(end);
+        }
+    }
+    void parseAnd(){
+        parseAdd();
+        while(!hasError&&match("&&")){
+            emitUnary(OP_BOOL);auto end=jump(OP_JUMP_FALSE,vsp-1);
+            --vsp;parseAdd();emitUnary(OP_BOOL);patch(end);
+        }
+    }
+    void parseAdd(){
         parseCompare();
-        while (pos < expr_size) {
-            switch (expr[pos]) {
-                case '+': ++pos; parseCompare(); emitBinary(OP_ADD); break;
-                case '-': ++pos; parseCompare(); emitBinary(OP_SUB); break;
-                default: return;
-            }
+        while(!hasError&&pos<expr_size){
+            if(match("+")){parseCompare();emitBinary(OP_ADD);}
+            else if(match("-")){parseCompare();emitBinary(OP_SUB);}
+            else return;
         }
     }
-    HOST_DEVICE void parseCompare() {
+    void parseCompare(){
         parseEquality();
-        while (pos < expr_size) {
-            switch (expr[pos]) {
-                case '>': ++pos; parseEquality(); emitBinary(OP_GT); break;
-                case '<': ++pos; parseEquality(); emitBinary(OP_LT); break;
-                default: return;
-            }
+        while(!hasError&&pos<expr_size){
+            OpCode op;
+            if(match(">="))op=OP_GE;else if(match("<="))op=OP_LE;
+            else if(match(">"))op=OP_GT;else if(match("<"))op=OP_LT;else return;
+            parseEquality();emitBinary(op);
         }
     }
-    HOST_DEVICE void parseEquality() {
+    void parseEquality(){
         parseCosSim();
-        while (pos < expr_size) {
-            if (expr[pos] == '=') {
-                ++pos;
-                parseCosSim();
-                emitBinary(OP_EQ);
-            } else return;
+        while(!hasError&&pos<expr_size){
+            OpCode op;
+            if(match("!="))op=OP_NE;else if(match("==")||match("="))op=OP_EQ;else return;
+            parseCosSim();emitBinary(op);
         }
     }
-    HOST_DEVICE void parseCosSim() {
+    void parseCosSim(){
         parseTerm();
-        while (pos < expr_size) {
-            if (expr[pos] == '&') {
-                ++pos;
-                parseTerm();
-                emitBinary(OP_COS_SIM);
-            } else return;
+        while(!hasError&&pos<expr_size&&expr[pos]=='&'&&expr[pos+1]!='&'){
+            ++pos;parseTerm();emitBinary(OP_COS_SIM);
         }
     }
     HOST_DEVICE void parseTerm() {
@@ -679,9 +669,10 @@ private:
         }
     }
     HOST_DEVICE void parseFactor() {
-        if (pos >= expr_size) return;
+        if (pos >= expr_size) { hasError = true; return; }
         char c = expr[pos];
     
+        if(c=='!'){++pos;parseFactor();emitUnary(OP_NOT);return;}
         // 1. Handle Unary Plus (just skip it)
         if (c == '+') {
             ++pos;
@@ -701,7 +692,7 @@ private:
                 // Check if it's an imaginary unit (i, j, k...) 
                 // BUT ensure it's not the start of a function call like -j(c)
                 bool isStandaloneUnit = ExprTools::isImaginaryChar<Dim>(next) && 
-                                        (pos + 1 >= expr_size || expr[pos+1] != '(');
+                                        (pos + 1 >= expr_size || (!ExprTools::isIdentifierChar(expr[pos+1]) && expr[pos+1] != '('));
     
                 if (isDigit || isStandaloneUnit) {
                     parseNumber(true); // Bake the negative sign
@@ -720,7 +711,7 @@ private:
         if (c == '(') {
             ++pos;
             parseExpression();
-            if (pos < expr_size && expr[pos] == ')') ++pos;
+            if (pos < expr_size && expr[pos] == ')') ++pos; else hasError = true;
             return;
         }
     
@@ -748,8 +739,7 @@ private:
             }
     
             // Known variable or array
-            if (ExprTools::containsToken(oVarNames, 5, name) ||
-                ExprTools::containsToken(varNames, 10, name) ||
+            if (findVariableIndex<Dim>(name,varEntries,numVars)>=0 ||
                 (pos < expr_size && expr[pos] == '[')) 
             {
                 parseVarOrArray(name);
@@ -765,21 +755,21 @@ private:
     
             // FALLBACK: Unknown identifier (e.g., 'q')
             // We already advanced 'pos' in the while loop, so we just emit 0 and move on.
-            emitConstant(Hypercomplex<Dim>(0.0));
+            hasError = true;
             return;
         }
     
         // Ultimate fallback for stray characters
         if (pos < expr_size) ++pos;
-        emitConstant(Hypercomplex<Dim>(0.0));
+        hasError = true;
     }
 
     HOST_DEVICE void parseNumber(bool isNegative) {
-        const int MAX_NUM_LEN = 63;
+        const int MAX_NUM_LEN = MAX_EXPR_SIZE - 1;
         char number[MAX_NUM_LEN + 1];
         int idx = 0;
 
-        Hypercomplex<Dim> constVal;          // all components zero
+        H constVal;          // all components zero
         char ident = '\0';                   // imaginary unit, if any
 
         while (pos < expr_size) {
@@ -822,8 +812,23 @@ private:
         }
 
         number[idx] = '\0';
-        DefaultType val = (idx == 0) ? 1.0 : ExprTools::my_atof(number);
-        if (isNegative) val = -val;
+        if(idx){int p=0,digits=0;while(p<idx&&ExprTools::my_isdigit(number[p])){++p;++digits;}
+            if(p<idx&&number[p]=='.'){++p;while(p<idx&&ExprTools::my_isdigit(number[p])){++p;++digits;}}
+            if(!digits){hasError=true;return;}
+            if(p<idx&&(number[p]=='e'||number[p]=='E')){++p;if(p<idx&&(number[p]=='+'||number[p]=='-'))++p;int start=p;while(p<idx&&ExprTools::my_isdigit(number[p]))++p;if(p==start){hasError=true;return;}}
+            if(p!=idx){hasError=true;return;}
+        }
+        auto val = [&]() {
+            if constexpr(requires{H::literal(number);}){
+                std::string text=idx==0?"1":number;
+                if(isNegative)text.insert(text.begin(),'-');
+                return H::literal(text.c_str());
+            }else{
+                auto x=idx==0?typename H::Scalar(1):ExprTools::my_atof<typename H::Scalar>(number);
+                return isNegative?-x:x;
+            }
+        }();
+        if constexpr(!requires{H::literal(number);}){if(!std::isfinite(val)){hasError=true;return;}}
 
         // --- Assign value to the appropriate component ---
         switch (ident) {
@@ -886,7 +891,7 @@ private:
             }
         }
 
-        emitConstant(Hypercomplex<Dim>(0.0));
+        hasError = true;
     }
 
     HOST_DEVICE bool parseUnaryFunction(unsigned int h) {
@@ -938,10 +943,9 @@ private:
             case H_MAX:      emitBinary(OP_MAX);  return true;
             case H_MIN:      emitBinary(OP_MIN);  return true;
             case H_DOT:      emitBinary(OP_DOT);  return true;
+            case H_DISTANCE: emitBinary(OP_DISTANCE); return true;
 
-            // case H_CIRCLE:   emitBinary(OP_CIRCLE);   return true;
-            // case H_RECT:     emitBinary(OP_RECT);     return true;
-            // case H_TRIANGLE: emitBinary(OP_TRIANGLE); return true;
+
         }
         return false;
     }
@@ -951,9 +955,14 @@ private:
             case H_IF:    emitTernary(OP_IF); return true;
             case H_SPIN:  emitTernary(OP_SPIN); return true;
             case H_ROT:   emitTernary(OP_ROTATION); return true;
-            // case H_ELL:   emitTernary(OP_ELLIPSOID); return true;
-            // case H_LINE:  emitTernary(OP_LINE); return true;
+            case H_ELL: emitTernary(OP_ELLIPSOID); return true;
+            case H_LINE: emitTernary(OP_LINE); return true;
+            case H_SEGMENT: emitTernary(OP_SEGMENT); return true;
+            case H_CIRCLE: emitTernary(OP_CIRCLE); return true;
+            case H_RECT: emitTernary(OP_RECT); return true;
             case H_LERP:  emitTernary(OP_LERP); return true;
+            case H_MIX: emitTernary(OP_MIX); return true;
+            case H_COMPONENT_MIX: emitTernary(OP_COMPONENT_MIX); return true;
 
     #ifndef USE_CUDA
             case H_RAND:  emitTernary(OP_RAND); return true;
@@ -963,6 +972,9 @@ private:
     }
 
     HOST_DEVICE void parseFunction(const char* func) {
+        static constexpr const char* names[]={"sqrt","log","logn","exp","sin","cos","tan","sinh","cosh","tanh","arg","conj","mag","abs","re","im","i","j","k","l","m","n","o","round","sign","gamma","zeta","airy","pow","root","max","min","dot","if","rand","spin","rotation","lerp","mix","componentmix","distance","line","segment","circle","rect","ellipsoid","triangle"};
+        bool known=false;for(auto n:names)if(std::strcmp(n,func)==0){known=true;break;}
+        if(!known){hasError=true;return;}
         unsigned int h = ExprTools::str2int(func);
         ++pos;
 
@@ -975,13 +987,13 @@ private:
                 ++pos;
                 return;
             }
-            emitConstant(Hypercomplex<Dim>(0.0));
+            hasError = true;
             return;
         }
 
         // expect comma → binary or ternary
         if (pos >= expr_size || expr[pos] != ',') {
-            emitConstant(Hypercomplex<Dim>(0.0));
+            hasError = true;
             return;
         }
         ++pos;
@@ -994,19 +1006,27 @@ private:
                 ++pos;
                 return;
             }
-            emitConstant(Hypercomplex<Dim>(0.0));
+            hasError = true;
             return;
         }
 
         // expect second comma → ternary
         if (pos >= expr_size || expr[pos] != ',') {
-            emitConstant(Hypercomplex<Dim>(0.0));
+            hasError = true;
             return;
         }
         ++pos;
 
         parseExpression();
 
+        if(std::strcmp(func,"triangle")==0){
+            if(!match(",")){hasError=true;return;}
+            parseExpression();
+            if(!match(")")||vsp<4||!canEmit()){hasError=true;return;}
+            emit3(OP_TRIANGLE,vsp-4,vsp-4,vsp-3,vsp-2);
+            if(!hasError){bytecode[bytecode_size-1].in4=vsp-1;vsp-=3;}
+            return;
+        }
         // try ternary
         if (parseTernaryFunction(h)) {
             if (expr[pos] == ')') {
@@ -1016,24 +1036,24 @@ private:
         }
 
         // fallback
-        emitConstant(Hypercomplex<Dim>(0.0));
+        hasError = true;
     }
 };
 
 
-template <int Dim>
+template <int Dim,class T=DefaultType>
 HOST_DEVICE inline void evaluateBytecode(
-    Hypercomplex<Dim>& out,
-    const Instruction<Dim>* code,
+    Hypercomplex<Dim,T>& out,
+    const Instruction<Dim,Hypercomplex<Dim,T>>* code,
     size_t size,
-    const VariableEntry<Dim>* vars,
+    const VariableEntry<Dim,Hypercomplex<Dim,T>>* vars,
     const ArrayEntry* arrays)
 {
-    alignas(alignof(Hypercomplex<Dim>)) Hypercomplex<Dim> R[MAX_REGISTERS]{};
+    alignas(alignof(Hypercomplex<Dim,T>)) Hypercomplex<Dim,T> R[MAX_REGISTERS]{};
     // bool hasError = false;
 
     for (size_t i = 0; i < size; ++i) {
-        const Instruction<Dim>& inst = code[i];
+        const Instruction<Dim,Hypercomplex<Dim,T>>& inst = code[i];
         switch (inst.op) {
 
             case OP_CONSTANT:
@@ -1045,130 +1065,147 @@ HOST_DEVICE inline void evaluateBytecode(
                 break;
 
             // --- arithmetic ---
-            case OP_ADD: Hypercomplex<Dim>::sum(R[inst.out], R[inst.in1], R[inst.in2]); break;
-            case OP_SUB: Hypercomplex<Dim>::sub(R[inst.out], R[inst.in1], R[inst.in2]); break;
-            case OP_MUL: Hypercomplex<Dim>::mul(R[inst.out], R[inst.in1], R[inst.in2]); break;
-            case OP_DIV: Hypercomplex<Dim>::div(R[inst.out], R[inst.in1], R[inst.in2]); break;
-            case OP_POW: Hypercomplex<Dim>::pow(R[inst.out], R[inst.in1], R[inst.in2]); break;
-            case OP_MUL_ADD: Hypercomplex<Dim>::mul_sum(R[inst.out], R[inst.in1], R[inst.in2], R[inst.in3]);
+            case OP_ADD: Hypercomplex<Dim,T>::sum(R[inst.out], R[inst.in1], R[inst.in2]); break;
+            case OP_SUB: Hypercomplex<Dim,T>::sub(R[inst.out], R[inst.in1], R[inst.in2]); break;
+            case OP_MUL: Hypercomplex<Dim,T>::mul(R[inst.out], R[inst.in1], R[inst.in2]); break;
+            case OP_DIV: Hypercomplex<Dim,T>::div(R[inst.out], R[inst.in1], R[inst.in2]); break;
+            case OP_POW: Hypercomplex<Dim,T>::pow(R[inst.out], R[inst.in1], R[inst.in2]); break;
+            case OP_MUL_ADD: Hypercomplex<Dim,T>::mul_sum(R[inst.out], R[inst.in1], R[inst.in2], R[inst.in3]);
             break;
 
             case OP_MOD: R[inst.out] = R[inst.in1] % R[inst.in2]; break;
 
 
             // --- comparisons ---
-            case OP_EQ:  R[inst.out] = Hypercomplex<Dim>((DefaultType)(R[inst.in1] == R[inst.in2])); break;
-            case OP_GT:  R[inst.out] = Hypercomplex<Dim>((DefaultType)(R[inst.in1] > R[inst.in2])); break;
-            case OP_LT:  R[inst.out] = Hypercomplex<Dim>((DefaultType)(R[inst.in1] < R[inst.in2])); break;
-            case OP_COS_SIM: Hypercomplex<Dim>::cosSim(R[inst.out],R[inst.in1],R[inst.in2]); break;
+            case OP_JUMP: i=inst.data.varIndex-1;continue;
+            case OP_JUMP_FALSE: if(R[inst.in1].v[0]==0)i=inst.data.varIndex-1;continue;
+            case OP_JUMP_TRUE: if(R[inst.in1].v[0]!=0)i=inst.data.varIndex-1;continue;
+            case OP_BOOL: R[inst.out]=Hypercomplex<Dim,T>(T(R[inst.in1].v[0]!=0));break;
+            case OP_NOT: R[inst.out]=Hypercomplex<Dim,T>(T(R[inst.in1].v[0]==0));break;
+            case OP_NE: R[inst.out]=Hypercomplex<Dim,T>(T(!(R[inst.in1]==R[inst.in2])));break;
+            case OP_LE: R[inst.out]=Hypercomplex<Dim,T>(T(!(R[inst.in1]>R[inst.in2])));break;
+            case OP_GE: R[inst.out]=Hypercomplex<Dim,T>(T(!(R[inst.in1]<R[inst.in2])));break;
+            case OP_EQ:  R[inst.out] = Hypercomplex<Dim,T>((T)(R[inst.in1] == R[inst.in2])); break;
+            case OP_GT:  R[inst.out] = Hypercomplex<Dim,T>((T)(R[inst.in1] > R[inst.in2])); break;
+            case OP_LT:  R[inst.out] = Hypercomplex<Dim,T>((T)(R[inst.in1] < R[inst.in2])); break;
+            case OP_COS_SIM: Hypercomplex<Dim,T>::cosSim(R[inst.out],R[inst.in1],R[inst.in2]); break;
 
             // --- unary ---
             case OP_NEG:  R[inst.out] = -R[inst.in1]; break;
 
-            case OP_SQRT: Hypercomplex<Dim>::sqrt(R[inst.out],R[inst.in1]); break;
-            case OP_LOG:  Hypercomplex<Dim>::log(R[inst.out], R[inst.in1]); break;
-            case OP_EXP:  Hypercomplex<Dim>::exp(R[inst.out], R[inst.in1]); break;
+            case OP_SQRT: Hypercomplex<Dim,T>::sqrt(R[inst.out],R[inst.in1]); break;
+            case OP_LOG:  Hypercomplex<Dim,T>::log(R[inst.out], R[inst.in1]); break;
+            case OP_EXP:  Hypercomplex<Dim,T>::exp(R[inst.out], R[inst.in1]); break;
 
-            case OP_SIN:  Hypercomplex<Dim>::sin(R[inst.out], R[inst.in1]); break;
-            case OP_COS: Hypercomplex<Dim>::cos(R[inst.out], R[inst.in1]); break;
-            case OP_TAN:  Hypercomplex<Dim>::tan(R[inst.out], R[inst.in1]); break;
+            case OP_SIN:  Hypercomplex<Dim,T>::sin(R[inst.out], R[inst.in1]); break;
+            case OP_COS: Hypercomplex<Dim,T>::cos(R[inst.out], R[inst.in1]); break;
+            case OP_TAN:  Hypercomplex<Dim,T>::tan(R[inst.out], R[inst.in1]); break;
 
-            case OP_SINH: Hypercomplex<Dim>::sinh(R[inst.out], R[inst.in1]); break;
-            case OP_COSH: Hypercomplex<Dim>::cosh(R[inst.out], R[inst.in1]); break;
-            case OP_TANH: Hypercomplex<Dim>::tanh(R[inst.out], R[inst.in1]); break;
+            case OP_SINH: Hypercomplex<Dim,T>::sinh(R[inst.out], R[inst.in1]); break;
+            case OP_COSH: Hypercomplex<Dim,T>::cosh(R[inst.out], R[inst.in1]); break;
+            case OP_TANH: Hypercomplex<Dim,T>::tanh(R[inst.out], R[inst.in1]); break;
 
-            case OP_ARG:  Hypercomplex<Dim>::hc_arg(R[inst.out],R[inst.in1]); break;
+            case OP_ARG:  Hypercomplex<Dim,T>::hc_arg(R[inst.out],R[inst.in1]); break;
             case OP_CONJ: R[inst.out]=R[inst.in1].conj(); break;
-            case OP_MAG:  Hypercomplex<Dim>::hc_mag(R[inst.out],R[inst.in1]); break;
-            case OP_ABS:  Hypercomplex<Dim>::abs(R[inst.out],R[inst.in1]); break;
+            case OP_MAG:  Hypercomplex<Dim,T>::hc_mag(R[inst.out],R[inst.in1]); break;
+            case OP_ABS:  Hypercomplex<Dim,T>::abs(R[inst.out],R[inst.in1]); break;
 
-            case OP_REAL: R[inst.out] = Hypercomplex<Dim>(R[inst.in1].v[0]); break;
-            case OP_IMAG: Hypercomplex<Dim>::get_imag(R[inst.out], R[inst.in1]); break;
+            case OP_REAL: R[inst.out] = Hypercomplex<Dim,T>(R[inst.in1].v[0]); break;
+            case OP_IMAG: Hypercomplex<Dim,T>::get_imag(R[inst.out], R[inst.in1]); break;
 
             case OP_I:
-                R[inst.out] = Hypercomplex<Dim>(R[inst.in1].v[1]); // i component
+                R[inst.out] = Hypercomplex<Dim,T>(R[inst.in1].v[1]); // i component
                 break;
             case OP_J:
                 if constexpr (Dim >= 4)
-                    R[inst.out] = Hypercomplex<Dim>(R[inst.in1].v[2]);
+                    R[inst.out] = Hypercomplex<Dim,T>(R[inst.in1].v[2]);
                 // else
                 //     hasError = true;
                 break;
             case OP_K:
                 if constexpr (Dim >= 4)
-                    R[inst.out] = Hypercomplex<Dim>(R[inst.in1].v[3]);
+                    R[inst.out] = Hypercomplex<Dim,T>(R[inst.in1].v[3]);
                 // else
                 //     hasError = true;
                 break;
             case OP_L:
                 if constexpr (Dim >= 8)
-                    R[inst.out] = Hypercomplex<Dim>(R[inst.in1].v[4]);
+                    R[inst.out] = Hypercomplex<Dim,T>(R[inst.in1].v[4]);
                 // else
                 //     hasError = true;
                 break;
 
-            case OP_ROUND: Hypercomplex<Dim>::round(R[inst.out],R[inst.in1]); break;
-            case OP_SIGN:  Hypercomplex<Dim>::sign(R[inst.out],R[inst.in1]); break;
-            case OP_GAMMA: Hypercomplex<Dim>::gamma(R[inst.out],R[inst.in1]); break;
-            case OP_ZETA:  Hypercomplex<Dim>::zeta(R[inst.out],R[inst.in1]); break;
-            case OP_AIRY:  Hypercomplex<Dim>::airy(R[inst.out],R[inst.in1]); break;
+            case OP_M: if constexpr (Dim >= 8) R[inst.out] = Hypercomplex<Dim,T>(R[inst.in1].v[5]); break;
+            case OP_N: if constexpr (Dim >= 8) R[inst.out] = Hypercomplex<Dim,T>(R[inst.in1].v[6]); break;
+            case OP_O: if constexpr (Dim >= 8) R[inst.out] = Hypercomplex<Dim,T>(R[inst.in1].v[7]); break;
+            case OP_ROUND: Hypercomplex<Dim,T>::round(R[inst.out],R[inst.in1]); break;
+            case OP_SIGN:  Hypercomplex<Dim,T>::sign(R[inst.out],R[inst.in1]); break;
+            case OP_GAMMA: Hypercomplex<Dim,T>::gamma(R[inst.out],R[inst.in1]); break;
+            case OP_ZETA:  Hypercomplex<Dim,T>::zeta(R[inst.out],R[inst.in1]); break;
+            case OP_AIRY:  Hypercomplex<Dim,T>::airy(R[inst.out],R[inst.in1]); break;
 
             // --- binary functions ---
-            case OP_LOGN: Hypercomplex<Dim>::logn(R[inst.out],R[inst.in1],R[inst.in2]); break;
-            case OP_ROOT: Hypercomplex<Dim>::root(R[inst.out],R[inst.in1],R[inst.in2]); break;
-            case OP_MAX:  Hypercomplex<Dim>::maximum(R[inst.out],R[inst.in1],R[inst.in2]);break;
-            case OP_MIN:  Hypercomplex<Dim>::minimum(R[inst.out],R[inst.in1],R[inst.in2]); break;
-            case OP_DOT:  Hypercomplex<Dim>::hc_dot(R[inst.out],R[inst.in1],R[inst.in2]); break;
+            case OP_LOGN: Hypercomplex<Dim,T>::logn(R[inst.out],R[inst.in1],R[inst.in2]); break;
+            case OP_ROOT: Hypercomplex<Dim,T>::root(R[inst.out],R[inst.in1],R[inst.in2]); break;
+            case OP_MAX:  Hypercomplex<Dim,T>::maximum(R[inst.out],R[inst.in1],R[inst.in2]);break;
+            case OP_MIN:  Hypercomplex<Dim,T>::minimum(R[inst.out],R[inst.in1],R[inst.in2]); break;
+            case OP_DOT:  Hypercomplex<Dim,T>::hc_dot(R[inst.out],R[inst.in1],R[inst.in2]); break;
 
-            // case OP_CIRCLE:   R[inst.out] = R[inst.in1].circle(R[inst.in2]); break;
-            // case OP_RECT:     R[inst.out] = R[inst.in1].rect(R[inst.in2]); break;
-            // case OP_TRIANGLE: R[inst.out] = R[inst.in1].triangle(R[inst.in2]); break;
+
+            case OP_TRIANGLE: {
+                auto a=nativeGeometry<Dim>(Geometry::Segment,R[inst.in1],R[inst.in2],R[inst.in4]);
+                auto b=nativeGeometry<Dim>(Geometry::Segment,R[inst.in2],R[inst.in3],R[inst.in4]);
+                auto c=nativeGeometry<Dim>(Geometry::Segment,R[inst.in3],R[inst.in1],R[inst.in4]);
+                R[inst.out]=Hypercomplex<Dim,T>(std::min({a,b,c}));break;
+            }
 
             // --- ternary ---
             case OP_IF:
-                R[inst.out] = (fabs(R[inst.in1].v[0]) > EPS)
+                R[inst.out] = (R[inst.in1].v[0] != 0)
                     ? R[inst.in2]
                     : R[inst.in3];
                 break;
 
 #ifndef USE_CUDA
             case OP_RAND:
-                Hypercomplex<Dim>::random(R[inst.out],R[inst.in1],R[inst.in2], R[inst.in3]);
+                Hypercomplex<Dim,T>::random(R[inst.out],R[inst.in1],R[inst.in2], R[inst.in3]);
                 break;
 #endif
 
             case OP_SPIN:
-                Hypercomplex<Dim>::rotate_in_circle(R[inst.out], R[inst.in1], R[inst.in2], R[inst.in3]);
+                Hypercomplex<Dim,T>::rotate_in_circle(R[inst.out], R[inst.in1], R[inst.in2], R[inst.in3]);
                 break;
 
             case OP_ROTATION:
-                Hypercomplex<Dim>::rotation(R[inst.out], R[inst.in1], R[inst.in2], R[inst.in3]);
+                Hypercomplex<Dim,T>::rotation(R[inst.out], R[inst.in1], R[inst.in2], R[inst.in3]);
                 break;
 
-            // case OP_ELLIPSOID:
-            //     R[inst.out] = R[inst.in1].ellipsoid(R[inst.in2], R[inst.in3]);
-            //     break;
-
-            // case OP_LINE:
-            //     R[inst.out] = R[inst.in1].line(R[inst.in2], R[inst.in3]);
-            //     break;
+            case OP_LINE:case OP_SEGMENT:case OP_CIRCLE:case OP_RECT:case OP_ELLIPSOID:case OP_DISTANCE:
+                R[inst.out]=Hypercomplex<Dim,T>(nativeGeometry<Dim>(geometryOperation(inst.op),R[inst.in1],R[inst.in2],R[inst.in3]));break;
 
             case OP_LERP:
-                Hypercomplex<Dim>::lerp(R[inst.out], R[inst.in1], R[inst.in2], R[inst.in3]);
+                Hypercomplex<Dim,T>::legacy_lerp(R[inst.out], R[inst.in1], R[inst.in2], R[inst.in3]);
+                break;
+            case OP_COMPONENT_MIX: Hypercomplex<Dim,T>::lerp(R[inst.out],R[inst.in1],R[inst.in2],R[inst.in3]); break;
+            case OP_MIX:
+                Hypercomplex<Dim,T>::lerp(R[inst.out], R[inst.in1], R[inst.in2], R[inst.in3].v[0]);
                 break;
                 
             case OP_ARRAY_ACCESS: {
-                uint32_t idx = (uint32_t)fabs(R[inst.in1].v[0]);
                 const ArrayEntry& a = arrays[inst.data.arrayIndex];
+                auto raw = fabs(R[inst.in1].v[0]);
+                uint32_t idx = raw < a.size ? uint32_t(raw) : a.size;
                 R[inst.out] = (idx < a.size)
-                    ? Hypercomplex<Dim>(a.array[idx])
-                    : Hypercomplex<Dim>(0.0);
+                    ? Hypercomplex<Dim,T>(a.array[idx])
+                    : Hypercomplex<Dim,T>(0.0);
                 break;
             }
 
             default:
                 break;
         }
+        // Eager bytecode: an invalid intermediate cannot be hidden by a later comparison or select.
+        if(!R[inst.out].finite()){Hypercomplex<Dim,T>::invalid(out);return;}
     }
     out = R[0];
     return;

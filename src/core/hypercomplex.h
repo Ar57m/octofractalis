@@ -4,12 +4,15 @@
 
 
 #include <cstdio>
+#include <limits>
+#include <algorithm>
 #include "core/math_wrapper.h"
+#include "hypercomplex_product.h"
 
 #ifndef USE_CUDA
     #include <random>
     namespace ZetaTables {
-        static const DefaultType Weights[33] = {
+        static const double Weights[33] = {
             9.999999998835846782e-01, -9.999999960418790579e-01, 9.999999345745891333e-01,
             -9.999992994125932455e-01, 9.999945356976240873e-01, -9.999669061508029699e-01,
             9.998379682656377554e-01, -9.993406364228576422e-01, 9.977243079338222742e-01,
@@ -23,7 +26,7 @@
             6.542541086673736572e-08, -3.958120942115783691e-09, 1.164153218269348145e-10
         };
 
-        static const DefaultType LogK[33] = {
+        static const double LogK[33] = {
             0.0, 0.693147180559945286, 1.098612288668109782, 1.386294361119890572, 
             1.609437912434100282, 1.791759469228054957, 1.945910149055313232, 2.079441541679835748, 
             2.197224577336219564, 2.302585092994045901, 2.397895272798370669, 2.484906649788000355, 
@@ -35,47 +38,30 @@
             3.496507561466480229
         };
 
-        static const DefaultType LN2 = 0.6931471805599452862;
-        static const DefaultType LNPI = 1.1447298858494001741;
+        static const double LN2 = 0.6931471805599452862;
+        static const double LNPI = 1.1447298858494001741;
     }
 #endif
 
 
-static constexpr DefaultType EPS = sizeof(DefaultType) == sizeof(float)
-    ? 1e-6f
-    : 1e-12;
-
-template <int Dim>
+template<int Dim,class DefaultType=::DefaultType>
 class Hypercomplex {
+    static constexpr DefaultType SeriesTolerance=sizeof(DefaultType)==sizeof(float)?1e-6f:1e-12;
 private:
-    HOST_DEVICE static inline DefaultType noNan(const DefaultType v) {
-        return (my_abs(v) < Max_flt) ? v : Max_flt;
-    }
-
     HOST_DEVICE static inline DefaultType signDefaultType(const DefaultType value) {
         return (value > 0) - (value < 0);
     }
     HOST_DEVICE static inline DefaultType my_fmod(const DefaultType a, const DefaultType b) {
-        DefaultType abs_b = my_abs(b);
-        DefaultType abs_a = my_abs(a);
-
-        if (!(abs_b < Max_flt) || !(abs_a < Max_flt) || abs_b < EPS)
-            return 0.0;
-
-        DefaultType result = a - my_floor(a / b) * b;
-
-        // Optional cleanup for near-zero residue
-        if (my_abs(result) < EPS) return 0.0;
-
-        return (b > 0)
-            ? (result < 0 ? result + abs_b : result)
-            : (result > 0 ? result - abs_b : result);
+        if (!std::isfinite(a) || !std::isfinite(b)) return invalidValue();
+        if (b == 0) return 0; // Component-wise modulo convention.
+        auto r = std::fmod(a,b);
+        return r != 0 && ((r < 0) != (b < 0)) ? r+b : r;
     }
 
     HOST_DEVICE static inline DefaultType combineDistances(const DefaultType baseDist, const Hypercomplex& q) {
         DefaultType totalMag = 0.0;
         mag(totalMag, q);
-        DefaultType base2dMag = my_sqrt(q.v[0] * q.v[0] + q.v[1] * q.v[0]);
+        DefaultType base2dMag = my_sqrt(q.v[0] * q.v[0] + q.v[1] * q.v[1]);
         DefaultType extraSq = (totalMag * totalMag) - (base2dMag * base2dMag);
         DefaultType extraDist = (extraSq > 0) ? my_sqrt(extraSq) : 0;
 
@@ -83,21 +69,44 @@ private:
     }
 
 public:
+    using Scalar=DefaultType;
     DefaultType v[Dim];
+    static DefaultType invalidValue(){return std::numeric_limits<DefaultType>::quiet_NaN();}
+    bool finite() const {for(auto x:v)if(!std::isfinite(x))return false;return true;}
+    static void invalid(Hypercomplex& out){out=Hypercomplex(invalidValue());}
+    static DefaultType maxComponent(const Hypercomplex& a,int start=0){
+        DefaultType m=0;for(int i=start;i<Dim;++i)m=std::max(m,my_abs(a.v[i]));return m;
+    }
+    static DefaultType stableNorm(const Hypercomplex& a,int start=0){
+        DefaultType sum=0;for(int i=start;i<Dim;++i)sum+=a.v[i]*a.v[i];
+        if(std::isfinite(sum)&&sum>=std::numeric_limits<DefaultType>::min())return my_sqrt(sum);
+        for(int i=start;i<Dim;++i)if(!std::isfinite(a.v[i]))return my_sqrt(sum);
+        auto m=maxComponent(a,start);if(m==0)return 0;
+        sum=0;for(int i=start;i<Dim;++i){auto x=a.v[i]/m;sum+=x*x;}
+        return m*my_sqrt(sum);
+    }
 
+    bool escapedRadius(double radius,DefaultType magSq)const{
+        auto r2=radius*radius;
+        if(std::isfinite(magSq)&&magSq>=std::numeric_limits<DefaultType>::min()&&
+            std::isfinite(r2)&&r2>=std::numeric_limits<DefaultType>::min())return magSq>=r2;
+        double sum=0;
+        for(auto x:v){if(std::abs(double(x))>=radius)return true;auto t=double(x)/radius;sum+=t*t;}
+        return sum>=1.0;
+    }
     HOST_DEVICE inline Hypercomplex() {
         for(int i = 0; i < Dim; ++i) v[i] = 0.0;
     }
 
     HOST_DEVICE inline Hypercomplex(const DefaultType* values) {
-        for(int i = 0; i < Dim; ++i) v[i] = noNan(values[i]);
+        for(int i = 0; i < Dim; ++i) v[i] = (values[i]);
     }
     HOST_DEVICE Hypercomplex(const Hypercomplex&) = default;
     HOST_DEVICE Hypercomplex(DefaultType r, DefaultType i=0.0, DefaultType j=0.0, DefaultType k=0.0, DefaultType l=0.0, DefaultType m=0.0, DefaultType n=0.0, DefaultType o=0.0) {
-        v[0] = noNan(r);
-        if constexpr (Dim >= 2) v[1] = noNan(i);
-        if constexpr (Dim >= 4) v[2] = noNan(j), v[3] = noNan(k);
-        if constexpr (Dim >= 8) v[4] = noNan(l), v[5] = noNan(m), v[6] = noNan(n), v[7] = noNan(o);
+        v[0] = (r);
+        if constexpr (Dim >= 2) v[1] = (i);
+        if constexpr (Dim >= 4) v[2] = (j), v[3] = (k);
+        if constexpr (Dim >= 8) v[4] = (l), v[5] = (m), v[6] = (n), v[7] = (o);
     }
 
     HOST_DEVICE inline void set_raw(const DefaultType* values) {
@@ -114,31 +123,31 @@ public:
     }
 
     HOST_DEVICE inline Hypercomplex& operator=(const DefaultType* values) {
-        for(int i = 0; i < Dim; ++i) v[i] = noNan(values[i]);
+        for(int i = 0; i < Dim; ++i) v[i] = (values[i]);
         return *this;
     }
 
     HOST_DEVICE inline Hypercomplex& operator=(const DefaultType& value) {
-        v[0] = noNan(value);
+        v[0] = (value);
         for(int i = 1; i < Dim; ++i) v[i] = 0.0;
         return *this;
     }
         // Instance methods for convenience
     HOST_DEVICE inline Hypercomplex operator+(const Hypercomplex& other) const {
         Hypercomplex res;
-        for(int i = 0; i < Dim; ++i) res.v[i] = noNan(v[i] + other.v[i]);
+        for(int i = 0; i < Dim; ++i) res.v[i] = (v[i] + other.v[i]);
         return res;
     }
 
     HOST_DEVICE inline Hypercomplex operator-(const Hypercomplex& other) const {
         Hypercomplex res;
-        for(int i = 0; i < Dim; ++i) res.v[i] = noNan(v[i] - other.v[i]);
+        for(int i = 0; i < Dim; ++i) res.v[i] = (v[i] - other.v[i]);
         return res;
     }
 
     HOST_DEVICE inline Hypercomplex operator-(DefaultType value) const {
         Hypercomplex res = *this;
-        res.v[0] = noNan(res.v[0] - value);
+        res.v[0] = (res.v[0] - value);
         return res;
     }
 
@@ -167,14 +176,13 @@ public:
     Hypercomplex operator/(DefaultType scalar) const {
         Hypercomplex result = *this;
         for (int i = 0; i < Dim; ++i) {
-            result.v[i] = noNan(result.v[i] / scalar);
+            result.v[i] = (result.v[i] / scalar);
         }
         return result;
     }
     
     HOST_DEVICE inline bool operator==(const Hypercomplex& other) const {
-        const DefaultType eps = 5e-5;
-        for(int i = 0; i < Dim; ++i) if (my_abs(v[i] - other.v[i]) > eps) return false;
+        for(int i=0;i<Dim;++i)if(v[i]!=other.v[i])return false;
         return true; 
     }
 
@@ -184,130 +192,58 @@ public:
         return res; 
     }
 
-    HOST_DEVICE inline bool operator<(const Hypercomplex& other) const {
-        DefaultType ma, mb;
-        mag(ma, *this);
-        mag(mb, other);
-        return ma < mb;
+    static int compareNorm(const Hypercomplex& a,const Hypercomplex& b){
+        DefaultType aa,bb;mag_squared(aa,a);mag_squared(bb,b);
+        if(std::isfinite(aa)&&std::isfinite(bb)&&aa>=std::numeric_limits<DefaultType>::min()&&bb>=std::numeric_limits<DefaultType>::min())
+            return (aa>bb)-(aa<bb);
+        if(!a.finite()||!b.finite())return 0;
+        auto m=std::max(maxComponent(a),maxComponent(b));if(m==0)return 0;
+        aa=bb=0;for(int i=0;i<Dim;++i){auto x=a.v[i]/m,y=b.v[i]/m;aa+=x*x;bb+=y*y;}
+        return (aa>bb)-(aa<bb);
     }
-
-    HOST_DEVICE inline bool operator>(const Hypercomplex& other) const {
-        DefaultType ma, mb;
-        mag(ma, *this);
-        mag(mb, other);
-        return ma > mb;
-    }
-
-
-
-
-
-
-
+    HOST_DEVICE inline bool operator<(const Hypercomplex& other)const{return compareNorm(*this,other)<0;}
+    HOST_DEVICE inline bool operator>(const Hypercomplex& other)const{return compareNorm(*this,other)>0;}
 
     HOST_DEVICE static inline void sum(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
-        for(int i = 0; i < Dim; ++i) out.v[i] = noNan(a.v[i] + b.v[i]);
+        for(int i = 0; i < Dim; ++i) out.v[i] = (a.v[i] + b.v[i]);
     }
     HOST_DEVICE static inline void sub(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
-        for(int i = 0; i < Dim; ++i) out.v[i] = noNan(a.v[i] - b.v[i]);
+        for(int i = 0; i < Dim; ++i) out.v[i] = (a.v[i] - b.v[i]);
     }
 
     HOST_DEVICE static inline void inv(Hypercomplex& out, const Hypercomplex& a) {
-        DefaultType m2 = 0;
-        mag(m2, a);
-
-        // Handle near-zero (avoid explosion)
-        if (m2 < EPS) {
-            for (int i = 0; i < Dim; ++i) out.v[i] = 0;
-            return;
-        }
-
-        DefaultType inv_m2 = DefaultType(1) / m2;
-
-        // Conjugate divided by |a|^2
-        out.v[0] =  a.v[0] * inv_m2;
-        for (int i = 1; i < Dim; ++i) {
-            out.v[i] = -a.v[i] * inv_m2;
-        }
+        div(out,Hypercomplex(1),a);
     }
     HOST_DEVICE static inline void div(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
-        DefaultType denom;
-        Hypercomplex res;
-        mag_squared(denom, b);
-        denom = 1.0 / denom;
-        mul(res, a, b.conj());
-        for(int i = 0; i < Dim; ++i)
-            out.v[i] = noNan(res.v[i] * denom);
+        DefaultType d;mag_squared(d,b);
+        // Normal-sized operands cannot overflow the product or underflow its scale.
+        constexpr auto bound=DefaultType(1ULL<<32); // float and double safe common range
+        auto ma=maxComponent(a);
+        if(d>=DefaultType(1)/bound && d<=bound && ma>=DefaultType(1)/bound && ma<=bound){
+            Hypercomplex r;mul(r,a,b.conj());auto inv=DefaultType(1)/d;
+            for(int i=0;i<Dim;++i)out.v[i]=r.v[i]*inv;
+            return;
+        }
+        if(!a.finite()||!b.finite()||b.isZero()){invalid(out);return;}
+        auto mb=maxComponent(b);
+        if(ma==0){out=Hypercomplex();return;}
+        int ea,eb;std::frexp(ma,&ea);std::frexp(mb,&eb);
+        Hypercomplex aa,bb,r;
+        for(int i=0;i<Dim;++i){aa.v[i]=std::scalbn(a.v[i],-ea);bb.v[i]=std::scalbn(b.v[i],-eb);}
+        mag_squared(d,bb);mul(r,aa,bb.conj());
+        for(int i=0;i<Dim;++i)out.v[i]=std::scalbn(r.v[i]/d,ea-eb);
     }
 
-    HOST_DEVICE static inline void mul(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
-        DefaultType res[Dim];
-
-        if constexpr (Dim == 2) {
-            res[0] = a.v[0] * b.v[0] - a.v[1] * b.v[1];
-            res[1] = a.v[0] * b.v[1] + a.v[1] * b.v[0];
-        }
-        else if constexpr (Dim == 4) {
-            const DefaultType r = a.v[0], i = a.v[1], j = a.v[2], k = a.v[3];
-            const DefaultType or_ = b.v[0], oi = b.v[1], oj = b.v[2], ok = b.v[3];
-            res[0] = r * or_ - i * oi - j * oj - k * ok;
-            res[1] = r * oi + i * or_ + j * ok - k * oj;
-            res[2] = r * oj - i * ok + j * or_ + k * oi;
-            res[3] = r * ok + i * oj - j * oi + k * or_;
-        }
-        else if constexpr (Dim == 8) {
-            // Cayley-Dickson: (A,B)(C,D) = (AC - conj(D)B, DA + B conj(C))
-            const DefaultType ar = a.v[0], ai = a.v[1], aj = a.v[2], ak = a.v[3];
-            const DefaultType br = a.v[4], bi = a.v[5], bj = a.v[6], bk = a.v[7];
-            const DefaultType cr = b.v[0], ci = b.v[1], cj = b.v[2], ck = b.v[3];
-            const DefaultType dr = b.v[4], di = b.v[5], dj = b.v[6], dk = b.v[7];
-
-            // AC (quaternion multiplication)
-            const DefaultType acr = ar * cr - ai * ci - aj * cj - ak * ck;
-            const DefaultType aci = ar * ci + ai * cr + aj * ck - ak * cj;
-            const DefaultType acj = ar * cj - ai * ck + aj * cr + ak * ci;
-            const DefaultType ack = ar * ck + ai * cj - aj * ci + ak * cr;
-
-            // conj(D) B
-            const DefaultType dbr = dr * br + di * bi + dj * bj + dk * bk;
-            const DefaultType dbi = dr * bi - di * br - dj * bk + dk * bj;
-            const DefaultType dbj = dr * bj + di * bk - dj * br - dk * bi;
-            const DefaultType dbk = dr * bk - di * bj + dj * bi - dk * br;
-
-            // first half = AC - conj(D)B
-            res[0] = acr - dbr;
-            res[1] = aci - dbi;
-            res[2] = acj - dbj;
-            res[3] = ack - dbk;
-
-            // D A
-            const DefaultType dar = dr * ar - di * ai - dj * aj - dk * ak;
-            const DefaultType dai = dr * ai + di * ar + dj * ak - dk * aj;
-            const DefaultType daj = dr * aj - di * ak + dj * ar + dk * ai;
-            const DefaultType dak = dr * ak + di * aj - dj * ai + dk * ar;
-
-            // B conj(C)
-            const DefaultType bcr = br * cr + bi * ci + bj * cj + bk * ck;
-            const DefaultType bci = -br * ci + bi * cr - bj * ck + bk * cj;
-            const DefaultType bcj = -br * cj + bi * ck + bj * cr - bk * ci;
-            const DefaultType bck = -br * ck - bi * cj + bj * ci + bk * cr;
-
-            // second half = D A + B conj(C)
-            res[4] = dar + bcr;
-            res[5] = dai + bci;
-            res[6] = daj + bcj;
-            res[7] = dak + bck;
-        }
-
-        for(int i = 0; i < Dim; ++i)
-            out.v[i] = noNan(res[i]);
+    HOST_DEVICE static inline void mul(Hypercomplex& out,const Hypercomplex& a,const Hypercomplex& b){
+        DefaultType res[Dim];hypercomplexProduct(res,a.v,b.v);
+        for(int i=0;i<Dim;++i)out.v[i]=(res[i]);
     }
 
     HOST_DEVICE static inline void mul_sum(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b, const Hypercomplex& c) {
         Hypercomplex tmp;
         mul(tmp, a, b);
         for(int i = 0; i < Dim; ++i)
-            out.v[i] = noNan(tmp.v[i] + c.v[i]);
+            out.v[i] = (tmp.v[i] + c.v[i]);
     }
 
 
@@ -331,7 +267,7 @@ public:
 
         DefaultType axis_m;
         mag(axis_m, axis);
-        int selector = static_cast<int>(axis_m);
+        int selector = axis_m>=0&&axis_m<28 ? static_cast<int>(axis_m) : -1;
 
         switch (selector) {
             case 0:  idx_i = 0; idx_j = 1; break; // (real, imag)
@@ -367,8 +303,9 @@ public:
 
         // Apply rotation logic using the input 'a' and writing to 'out'
         if (idx_i >= 0 && idx_j < Dim) {
-            out.v[idx_i] = noNan(a.v[idx_i] * cos_angle - a.v[idx_j] * sin_angle);
-            out.v[idx_j] = noNan(a.v[idx_i] * sin_angle + a.v[idx_j] * cos_angle);
+            const auto u=a.v[idx_i],v=a.v[idx_j];
+            out.v[idx_i] = (u * cos_angle - v * sin_angle);
+            out.v[idx_j] = (u * sin_angle + v * cos_angle);
         }
     }
 
@@ -388,8 +325,8 @@ public:
         }
 
         // For Dim 4 and 8: Use the Sandwich Product (R * input * conj(R))
-        DefaultType half_angle_sin = my_sin(angle_d / 2.0);
-        DefaultType half_angle_cos = my_cos(angle_d / 2.0);
+        DefaultType half_angle_sin = my_sin(angle_d / DefaultType(2));
+        DefaultType half_angle_cos = my_cos(angle_d / DefaultType(2));
 
         // 1. Calculate magnitude of the vector (imaginary) part of the axis
         DefaultType vec_mag = 0.0;
@@ -399,10 +336,9 @@ public:
         Hypercomplex rotor;
         rotor.v[0] = half_angle_cos;
         
-        if (vec_mag > EPS) {
-            DefaultType factor = half_angle_sin / vec_mag;
+        if (vec_mag > 0) {
             for (int i = 1; i < Dim; ++i) {
-                rotor.v[i] = axis_.v[i] * factor;
+                rotor.v[i] = (axis_.v[i]/vec_mag)*half_angle_sin;
             }
         } else {
             // If axis is null, return input unchanged
@@ -448,40 +384,32 @@ public:
             sum_ += a.v[i] * b.v[i];
         }
     
-        out = noNan(sum_);
+        out = (sum_);
     }
     
     HOST_DEVICE static inline void hc_dot(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
         for (int i = 0; i < Dim; ++i) {
-            out.v[i] = noNan(a.v[i] * b.v[i]);
+            out.v[i] = (a.v[i] * b.v[i]);
         }
     }
 
     HOST_DEVICE static inline void imag_mag(DefaultType& out, const Hypercomplex& other) {
-        DefaultType sum = 0.0;
-    
-        for (int i = 1; i < Dim; ++i) {
-            sum += other.v[i] * other.v[i];
-        }
-    
-        out = noNan(my_sqrt(sum));
+        out=stableNorm(other,1);
     }
     
     HOST_DEVICE static inline void mag_squared(DefaultType& out, const Hypercomplex& other) {
         DefaultType sum = 0.0;
         for(int i = 0; i < Dim; ++i) sum += other.v[i] * other.v[i];
-        out = noNan(sum);
+        out = (sum);
     }
 
     HOST_DEVICE static inline void mag(DefaultType& out, const Hypercomplex& other) {
-        DefaultType sum = 0.0;
-        mag_squared(sum, other);
-        out = my_sqrt(sum);
+        out=stableNorm(other);
     }
+    HOST_DEVICE static inline DefaultType mag(const Hypercomplex& other){return stableNorm(other);}
 
     HOST_DEVICE static inline void hc_mag(Hypercomplex& out, const Hypercomplex& other) {
-        out = Hypercomplex();
-        mag(out.v[0], other);
+        DefaultType m; mag(m,other); out=Hypercomplex(m);
     }
 
     HOST_DEVICE static inline void get_imag(Hypercomplex& out, const Hypercomplex& other) {
@@ -500,9 +428,11 @@ public:
         DefaultType img_mag = 0.0;
         imag_mag(img_mag, a);
 
-        out = (img_mag == 0.0)
-            ? 0.0
-            : my_atan2(img_mag, a.v[0]);
+        if constexpr(Dim==2)out=my_atan2(a.v[1],a.v[0]);
+        else if(!std::isfinite(img_mag)&&a.finite()){
+            auto scale=maxComponent(a);Hypercomplex q;for(int i=0;i<Dim;++i)q.v[i]=a.v[i]/scale;
+            out=my_atan2(stableNorm(q,1),q.v[0]);
+        }else out=my_atan2(img_mag,a.v[0]);
     }
 
     HOST_DEVICE static inline void hc_arg(Hypercomplex& out, const Hypercomplex& a) {
@@ -513,74 +443,60 @@ public:
 
     HOST_DEVICE inline bool isZero() const {
         for (int i = 0; i < Dim; ++i) {
-            if (my_abs(v[i]) > EPS)
+            if (v[i] != 0)
                 return false;
         }
         return true;
     }
     HOST_DEVICE inline bool isReal() const {
         for (int i = 1; i < Dim; ++i) {
-            if (my_abs(v[i]) > EPS)
+            if (v[i] != 0)
                 return false;
         }
         return true;
     }
 
     HOST_DEVICE static inline void maximum(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
-        DefaultType ma, mb;
-    
-        mag(ma, a);
-        mag(mb, b);
-    
-        out = (ma < mb) ? b : a;
+        out=compareNorm(a,b)<0?b:a;
     }
-    
-    HOST_DEVICE static inline void minimum(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
-        DefaultType ma, mb;
-    
-        mag(ma, a);
-        mag(mb, b);
-    
-        out = (ma > mb) ? b : a;
+    HOST_DEVICE static inline void minimum(Hypercomplex& out,const Hypercomplex& a,const Hypercomplex& b){
+        out=compareNorm(a,b)>0?b:a;
     }
 
     HOST_DEVICE static inline void cosSim(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
-        DefaultType ma, mb, d = 0.0;
-        mag(ma, a);
-        mag(mb, b);
-
-        if (ma < EPS || mb < EPS) {
-            out = 0.0;
-            return;
-        }
-
-        dot(d,a,b);
-        out.set_raw_r(noNan(d / (ma * mb)));
+        if(!a.finite()||!b.finite()){invalid(out);return;}
+        auto ma=maxComponent(a),mb=maxComponent(b);
+        if(ma==0||mb==0){out=0.0;return;}
+        DefaultType d=0,aa=0,bb=0;
+        for(int i=0;i<Dim;++i){auto x=a.v[i]/ma,y=b.v[i]/mb;d+=x*y;aa+=x*x;bb+=y*y;}
+        out.set_raw_r(d/my_sqrt(aa*bb));
     }
 
+    HOST_DEVICE static inline void legacy_lerp(Hypercomplex& out,const Hypercomplex& a,const Hypercomplex& b,const Hypercomplex& param){
+        DefaultType t,d;mag(t,param);dot(d,a,b);DefaultType sign=d<0?-1:1;
+        for(int i=0;i<Dim;++i)out.v[i]=(a.v[i]+t*(b.v[i]*sign-a.v[i]));
+    }
     HOST_DEVICE static inline void lerp(
         Hypercomplex& out,
         const Hypercomplex& a,
         const Hypercomplex& b,
-        const Hypercomplex& t_q
+        DefaultType t
     ) {
-        DefaultType t;
-        mag(t, t_q);
-    
-        // shortest path
-        DefaultType d;
-        dot(d, a, b);
-    
-        DefaultType sign = (d < 0.0) ? -1.0 : 1.0;
-    
         for (int i = 0; i < Dim; ++i) {
-            out.v[i] =
-                a.v[i] +
-                t * ((b.v[i] * sign) - a.v[i]);
+            out.v[i] = (a.v[i] + t * (b.v[i] - a.v[i]) );
         }
     }
 
-
+HOST_DEVICE static inline void lerp(
+    Hypercomplex& out,
+    const Hypercomplex& a,
+    const Hypercomplex& b,
+    const Hypercomplex& t)
+{
+    for (int i = 0; i < Dim; ++i)
+        out.v[i] = (a.v[i] + (b.v[i] - a.v[i]) * t.v[i]);
+    
+}
 
 
 
@@ -591,37 +507,25 @@ public:
 
     
 
-    HOST_DEVICE static inline void sqrt(Hypercomplex& out, const Hypercomplex& a) {
-        DefaultType m, mi;
-        mag(m, a);       
-        imag_mag(mi, a); 
-
-        // Handle zero case
-        if (m < EPS) {
-            for (int i = 0; i < Dim; ++i) out.v[i] = 0.0;
-            return;
-        }
-
-        // Half-angle components
-        DefaultType s_real = my_sqrt((m + a.v[0]) * 0.5);
-        DefaultType s_imag = my_sqrt((m - a.v[0]) * 0.5);
-
-        // 1. Assign real part
-        out.v[0] = noNan(s_real);
-
-        // 2. Assign imaginary parts
-        if (mi > EPS) {
-            // General case: distribute s_imag across existing vector direction
-            DefaultType factor = s_imag / mi;
-            for (int i = 1; i < Dim; ++i) 
-                out.v[i] = noNan(a.v[i] * factor);
-        } else {
-            // Pure real case
-            for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
-            
-            if (a.v[0] < 0.0) {
-                out.v[1] = s_imag; 
-            }
+    HOST_DEVICE static inline void sqrt(Hypercomplex& out, const Hypercomplex& input) {
+        const Hypercomplex a=input;
+        if(!a.finite()){invalid(out);return;}
+        auto scale=maxComponent(a);
+        if(scale==0){out=a;return;}
+        Hypercomplex q;for(int i=0;i<Dim;++i)q.v[i]=a.v[i]/scale;
+        auto m=mag(q), mi=stableNorm(q,1), rootScale=my_sqrt(scale);
+        if(q.v[0]>=0){
+            auto r=my_sqrt((m+q.v[0])*DefaultType(0.5))*rootScale;
+            out.v[0]=r;for(int i=1;i<Dim;++i)out.v[i]=(a.v[i]/r)*DefaultType(0.5);
+        }else{
+            auto t=my_sqrt((m-q.v[0])*DefaultType(0.5))*rootScale;
+            auto origMi=stableNorm(a,1);
+            out.v[0]=(origMi/t)*DefaultType(0.5);
+            if(!std::isfinite(origMi)){
+                out.v[0]=(mi/my_sqrt((m-q.v[0])*DefaultType(0.5)))*rootScale*DefaultType(0.5);
+                for(int i=1;i<Dim;++i)out.v[i]=(q.v[i]/mi)*t;
+            }else for(int i=1;i<Dim;++i)out.v[i]=origMi==0?0:(a.v[i]/origMi)*t;
+            if(origMi==0)out.v[1]=Dim==2?std::copysign(t,a.v[1]):t;
         }
     }
 
@@ -630,38 +534,41 @@ public:
         imag_mag(mi, a);
         DefaultType e_real = my_exp(a.v[0]);
 
-        if (mi < EPS) {
-            out.v[0] = noNan(e_real);
+        if (mi == 0) {
+            out.v[0] = (e_real);
             for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
         } else {
-            out.v[0] = noNan(e_real * my_cos(mi));
-            DefaultType factor = (e_real * my_sin(mi)) / mi;
+            out.v[0] = (e_real * my_cos(mi));
+            DefaultType factor = e_real * (my_sin(mi) / mi);
             for (int i = 1; i < Dim; ++i) 
-                out.v[i] = noNan(a.v[i] * factor);
+                out.v[i] = (a.v[i] * factor);
         }
     }
 
-    HOST_DEVICE static inline void log(Hypercomplex& out, const Hypercomplex& a) {
-        DefaultType m, mi;
-        mag(m, a);
+    HOST_DEVICE static inline void log(Hypercomplex& out, const Hypercomplex& input) {
+        const Hypercomplex a=input;
+        DefaultType mi;
         imag_mag(mi, a);
 
-        if (m < EPS) {
-            out.v[0] = -Max_flt; // Approx 
-            for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
-            return;
-        }
+        if(a.isZero()||!a.finite()){invalid(out);return;}
+        auto scale=maxComponent(a);DefaultType sum=0;
+        for(auto x:a.v){auto t=x/scale;sum+=t*t;}
+        out.v[0]=my_log(scale)+DefaultType(0.5)*my_log(sum);
 
-        out.v[0] = noNan(my_log(m));
-
-        if (mi < EPS) {
+        if (mi == 0) {
             for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
             // Branch cut: log of negative real has an imaginary part of pi*i
-            if (a.v[0] < 0.0) out.v[1] = 3.14159265358979323846; 
+            if (a.v[0] < 0.0) out.v[1] = Dim==2?std::copysign(DefaultType(3.14159265358979323846),a.v[1]):DefaultType(3.14159265358979323846); 
         } else {
-            DefaultType factor = my_atan2(mi, a.v[0]) / mi;
-            for (int i = 1; i < Dim; ++i)
-                out.v[i] = noNan(a.v[i] * factor);
+            DefaultType factor;
+            if(!std::isfinite(mi)){
+                Hypercomplex q;for(int i=0;i<Dim;++i)q.v[i]=a.v[i]/scale;
+                auto qm=stableNorm(q,1);factor=my_atan2(qm,q.v[0]);
+                for(int i=1;i<Dim;++i)out.v[i]=(q.v[i]/qm)*factor;
+            }else{
+                factor=my_atan2(mi,a.v[0]);
+                for(int i=1;i<Dim;++i)out.v[i]=(a.v[i]/mi)*factor;
+            }
         }
     }
 
@@ -673,12 +580,18 @@ public:
     }
 
     HOST_DEVICE static inline void pow(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
-        // Check if base is zero
-        DefaultType m;
-        mag(m, a);
-        if (m < EPS) {
-            for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
-            out.v[0]= b.isZero() ? 1.0 : 0.0;
+        const auto expReal=b.v[0];
+        bool integer=true;for(int i=1;i<Dim;++i)if(b.v[i]!=0)integer=false;
+        if(integer && expReal>=-65536 && expReal<=65536 && expReal==int(expReal)){
+            int n=int(expReal);Hypercomplex base=a,result(1.0);
+            if(n<0){inv(base,a);n=-n;}
+            while(n){if(n&1)mul(result,result,base);n>>=1;if(n)mul(base,base,base);}
+            out=result;return;
+        }
+        if(a.isZero()){
+            if(b.isReal()&&b.v[0]>0)out=Hypercomplex();
+            else if(b.isZero())out=Hypercomplex(1);
+            else invalid(out);
             return;
         }
 
@@ -689,79 +602,91 @@ public:
     }
 
     HOST_DEVICE static inline void root(Hypercomplex& out, const Hypercomplex& a, const Hypercomplex& b) {
-        DefaultType m;
-        mag(m, b);
-        if (m < EPS) {
-            out.v[0] = a.isZero() ? 0.0 : Max_flt;
-            for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
-            return;
-        }
-
+        if(b.isZero()){invalid(out);return;}
         Hypercomplex inv_b;
         inv(inv_b, b); 
         pow(out, a, inv_b);
     }
 
-    HOST_DEVICE static inline void sin(Hypercomplex& out, const Hypercomplex& a) {
+    HOST_DEVICE static inline void sin(Hypercomplex& out, const Hypercomplex& input) {
+        const Hypercomplex a=input;
         DefaultType mi;
         imag_mag(mi, a);
-        out.v[0] = noNan(my_sin(a.v[0]) * my_cosh(mi));
+        out.v[0] = (my_sin(a.v[0]) * my_cosh(mi));
 
-        if (mi < EPS) {
+        if (mi == 0) {
             for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
         } else {
             DefaultType scale = my_cos(a.v[0]) * (my_sinh(mi) / mi);
-            for (int i = 1; i < Dim; ++i) out.v[i] = noNan(a.v[i] * scale);
+            for (int i = 1; i < Dim; ++i) out.v[i] = (a.v[i] * scale);
         }
     }
 
-    HOST_DEVICE static inline void cos(Hypercomplex& out, const Hypercomplex& a) {
+    HOST_DEVICE static inline void cos(Hypercomplex& out, const Hypercomplex& input) {
+        const Hypercomplex a=input;
         DefaultType mi;
         imag_mag(mi, a);
-        out.v[0] = noNan(my_cos(a.v[0]) * my_cosh(mi));
+        out.v[0] = (my_cos(a.v[0]) * my_cosh(mi));
 
-        if (mi < EPS) {
+        if (mi == 0) {
             for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
         } else {
             DefaultType scale = -my_sin(a.v[0]) * (my_sinh(mi) / mi);
-            for (int i = 1; i < Dim; ++i) out.v[i] = noNan(a.v[i] * scale);
+            for (int i = 1; i < Dim; ++i) out.v[i] = (a.v[i] * scale);
         }
     }
 
     HOST_DEVICE static inline void tan(Hypercomplex& out, const Hypercomplex& a) {
+        auto m=stableNorm(a,1);
+        if(m>20 && a.finite()){
+            const auto q=a;auto t=my_exp(-2*m),si=my_sin(q.v[0]),co=my_cos(q.v[0]);
+            auto d=1+2*t*(co*co-si*si)+t*t;
+            out.v[0]=4*t*si*co/d;
+            for(int i=1;i<Dim;++i)out.v[i]=(q.v[i]/m)*(1-t*t)/d;
+            return;
+        }
         Hypercomplex s, c;
         sin(s, a); 
         cos(c, a);
         div(out, s, c);
     }
 
-    HOST_DEVICE static inline void sinh(Hypercomplex& out, const Hypercomplex& a) {
+    HOST_DEVICE static inline void sinh(Hypercomplex& out, const Hypercomplex& input) {
+        const Hypercomplex a=input;
         DefaultType mi;
         imag_mag(mi, a);
-        out.v[0] = noNan(my_sinh(a.v[0]) * my_cos(mi));
+        out.v[0] = (my_sinh(a.v[0]) * my_cos(mi));
 
-        if (mi < EPS) {
+        if (mi == 0) {
             for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
         } else {
             DefaultType scale = my_cosh(a.v[0]) * (my_sin(mi) / mi);
-            for (int i = 1; i < Dim; ++i) out.v[i] = noNan(a.v[i] * scale);
+            for (int i = 1; i < Dim; ++i) out.v[i] = (a.v[i] * scale);
         }
     }
 
-    HOST_DEVICE static inline void cosh(Hypercomplex& out, const Hypercomplex& a) {
+    HOST_DEVICE static inline void cosh(Hypercomplex& out, const Hypercomplex& input) {
+        const Hypercomplex a=input;
         DefaultType mi;
         imag_mag(mi, a);
-        out.v[0] = noNan(my_cosh(a.v[0]) * my_cos(mi));
+        out.v[0] = (my_cosh(a.v[0]) * my_cos(mi));
 
-        if (mi < EPS) {
+        if (mi == 0) {
             for (int i = 1; i < Dim; ++i) out.v[i] = 0.0;
         } else {
             DefaultType scale = my_sinh(a.v[0]) * (my_sin(mi) / mi);
-            for (int i = 1; i < Dim; ++i) out.v[i] = noNan(a.v[i] * scale);
+            for (int i = 1; i < Dim; ++i) out.v[i] = (a.v[i] * scale);
         }
     }
 
     HOST_DEVICE static inline void tanh(Hypercomplex& out, const Hypercomplex& a) {
+        if(my_abs(a.v[0])>20 && a.finite()){
+            const auto q=a;auto m=stableNorm(q,1),t=my_exp(-2*my_abs(q.v[0])),si=my_sin(m),co=my_cos(m);
+            auto d=1+2*t*(co*co-si*si)+t*t;
+            out.v[0]=std::copysign((1-t*t)/d,q.v[0]);
+            for(int i=1;i<Dim;++i)out.v[i]=m==0?0:(q.v[i]/m)*4*t*si*co/d;
+            return;
+        }
         Hypercomplex s, c;
         sinh(s, a); 
         cosh(c, a);
@@ -780,6 +705,21 @@ public:
 
 
     HOST_DEVICE static inline void gamma(Hypercomplex& out, const Hypercomplex& a) {
+        if constexpr(sizeof(DefaultType)==sizeof(float)){
+            using Wide=Hypercomplex<Dim,double>;
+            Wide input,result;for(int j=0;j<Dim;++j)input.v[j]=a.v[j];
+            Wide::gamma(result,input);for(int j=0;j<Dim;++j)out.v[j]=DefaultType(result.v[j]);return;
+        }
+        if(a.isReal()){
+            if(a.v[0]<=0&&a.v[0]==my_floor(a.v[0])){invalid(out);return;}
+            out=Hypercomplex(my_tgamma(a.v[0]));return;
+        }
+        if(a.v[0]<0.5){
+            const Hypercomplex q=a;Hypercomplex t,g,d;
+            gamma(g,Hypercomplex(1)-q);
+            sin(t,Hypercomplex(DefaultType(3.14159265358979323846))*q);
+            mul(d,t,g);div(out,Hypercomplex(DefaultType(3.14159265358979323846)),d);return;
+        }
         static constexpr DefaultType lanczos_coeffs[9] = {
             0.99999999999980993,
             676.5203681218851,
@@ -862,11 +802,8 @@ public:
         exp(denom, tmp);
         sub(denom, Hypercomplex(1.0), denom);
     
-        DefaultType m;
-        mag(m, denom);
-    
-        if (m < EPS) {
-            out.set_raw_r(Max_flt);
+        if (denom.isZero()) {
+            invalid(out);
         } else {
             div(out, eta_sum, denom);
         }
@@ -922,11 +859,8 @@ public:
     
         sub(denom, Hypercomplex(1.0), denom);
     
-        DefaultType m;
-        mag(m, denom);
-    
-        if (m < EPS) {
-            out.set_raw_r(Max_flt);
+        if (denom.isZero()) {
+            invalid(out);
         } else {
             div(out, eta_sum, denom);
         }
@@ -936,6 +870,11 @@ public:
     
     // Main zeta function – no recursion, minimal stack.
     HOST_DEVICE static inline void zeta(Hypercomplex& out, const Hypercomplex& s) {
+        if constexpr(sizeof(DefaultType)==sizeof(float)){
+            using Wide=Hypercomplex<Dim,double>;
+            Wide input,result;for(int j=0;j<Dim;++j)input.v[j]=s.v[j];
+            Wide::zeta(result,input);for(int j=0;j<Dim;++j)out.v[j]=DefaultType(result.v[j]);return;
+        }
     
         const Hypercomplex ONE(1.0);
         const Hypercomplex TWO(2.0);
@@ -947,12 +886,12 @@ public:
     
             DefaultType r = s.v[0];
     
-            if (my_abs(r - 1.0) < EPS) {
-                out.set_raw_r(Max_flt);
+            if (r == 1.0) {
+                invalid(out);
                 return;
             }
     
-            if (my_abs(r) < EPS) {
+            if (r == 0) {
                 out.set_raw_r(-0.5);
                 return;
             }
@@ -962,7 +901,7 @@ public:
     
                 DefaultType half = r * 0.5;
     
-                if (my_abs(half - my_round(half)) < EPS) {
+                if (half == my_round(half)) {
                     out.set_raw_r(0.0);
                     return;
                 }
@@ -1070,97 +1009,66 @@ public:
     #endif
     }
     
-    HOST_DEVICE static inline void airy(Hypercomplex& out, const Hypercomplex& input) {
-        const int maxTerms = 100;
-        Hypercomplex summ(0.0);
-    
-        // Constants
-        const DefaultType A0 = 1.0 / my_pow(3.0, 1.0 / 3.0);
-        const DefaultType r  = 1.0 / 9.0;
-        const DefaultType gamma13 = my_tgamma(1.0 / 3.0);
-        const DefaultType gamma23 = my_tgamma(2.0 / 3.0);
-    
-        // Q = input * gamma23
-        Hypercomplex Q;
-        mul(Q, input, Hypercomplex(gamma23));
-        // Q3 = input^3
-        Hypercomplex Q3;
-        pow(Q3, input, Hypercomplex(3.0));
-    
-        const DefaultType mul_gammas =
-            gamma13 * gamma23;
-    
-        // Iterative variables
-        DefaultType fact     = 1.0;
-        DefaultType poch23   = 1.0;
-        DefaultType poch43   = 1.0;
-        DefaultType r_k      = 1.0;
-    
-        Hypercomplex Q3_k(1.0);
-        Hypercomplex term;
-        Hypercomplex bracket;
-        Hypercomplex temp1;
-        Hypercomplex temp2;
-    
-        for (int k = 0; k < maxTerms; ++k) {
-    
-            // temp1 = Q * poch23
-            mul(temp1, Q, Hypercomplex(poch23));
-    
-            // temp2 = A0 * gamma13 * poch43
-            temp2 = Hypercomplex(
-                A0 * gamma13 * poch43
-            );
-    
-            // bracket = temp1 - temp2
-            sub(bracket, temp1, temp2);
-    
-            // temp1 = Q3_k * bracket
-            mul(temp1, Q3_k, bracket);
-    
-            // scale by -(A0 * r_k)
-            mul(
-                bracket,
-                temp1,
-                Hypercomplex(-(A0 * r_k))
-            );
-    
-            // divide by denominator
-            DefaultType denom =
-                fact *
-                mul_gammas *
-                poch23 *
-                poch43;
-    
-            mul(
-                term,
-                bracket,
-                Hypercomplex(1.0 / denom)
-            );
-    
-            // summ += term
-            sum(summ, summ, term);
-    
-            // Early termination
-            DefaultType m;
-            mag(m, term);
-    
-            if (m < EPS)
-                break;
-    
-            // Update iteration variables
-            fact *= (k + 1);
-            // 2/3 and 4/3
-            poch23 *= (0.6666666666666667 + k);
-            poch43 *= (1.333333333333333 + k);
-    
-            r_k *= r;
-    
-            // Q3_k *= Q3
-            mul(Q3_k, Q3_k, Q3);
+    static Hypercomplex airyAsymptotic(const Hypercomplex& z){
+        Hypercomplex root,fourth,exponent,decay;
+        sqrt(root,z);sqrt(fourth,root);
+        exponent=(z*root)*Hypercomplex(DefaultType(2.0/3));
+        const Hypercomplex inverse=Hypercomplex(1)/exponent;
+        Hypercomplex term(1),sum(1);
+        DefaultType previous=1;
+        for(int k=1;k<=200;++k){
+            term=(term*inverse)*Hypercomplex(DefaultType(-double((6*k-5)*(6*k-1))/(72*k)));
+            auto size=mag(term);if(size>previous)break;sum=sum+term;previous=size;
+            if(size<=std::numeric_limits<DefaultType>::epsilon()*mag(sum))break;
         }
-    
-        out = summ;
+        exp(decay,-exponent);
+        return (decay*sum)/(fourth*Hypercomplex(DefaultType(3.5449077018110320546)));
+    }
+
+    HOST_DEVICE static inline void airy(Hypercomplex& out, const Hypercomplex& input) {
+        if constexpr(sizeof(DefaultType)==sizeof(float)){
+            using Wide=Hypercomplex<Dim,double>;
+            Wide z,r;for(int j=0;j<Dim;++j)z.v[j]=input.v[j];
+            Wide::airy(r,z);for(int j=0;j<Dim;++j)out.v[j]=DefaultType(r.v[j]);return;
+        }
+        if(input.isReal()&&input.v[0]>120&&std::isfinite(input.v[0])){out=Hypercomplex();return;}
+        const auto size=mag(input);
+        if(!std::isfinite(size)){invalid(out);return;}
+        if(size>=8){
+            if(input.isReal()&&input.v[0]<0){
+                const auto x=-input.v[0],xi=DefaultType(2.0/3)*x*my_sqrt(x);
+                if(!std::isfinite(xi)){invalid(out);return;}
+                DefaultType term=1,even=1,odd=0;
+                for(int k=1;k<=200;++k){
+                    auto next=term*DefaultType(double((6*k-5)*(6*k-1))/(72*k))/xi;
+                    if(next>term)break;term=next;
+                    auto signedTerm=(k/2)%2?-term:term;
+                    if(k%2)odd+=signedTerm;else even+=signedTerm;
+                    if(term<std::numeric_limits<DefaultType>::epsilon())break;
+                }
+                auto angle=xi+DefaultType(0.78539816339744830962);
+                out=Hypercomplex((my_sin(angle)*even-my_cos(angle)*odd)/(DefaultType(1.7724538509055160273)*my_sqrt(my_sqrt(x))));return;
+            }
+            if(input.v[0]>=0){out=airyAsymptotic(input);return;}
+            DefaultType imag;imag_mag(imag,input);
+            Hypercomplex omega(DefaultType(-.5));
+            for(int j=1;j<Dim;++j)omega.v[j]=(input.v[j]/imag)*DefaultType(0.86602540378443864676);
+            auto omega2=omega.conj();
+            out=-(omega*airyAsymptotic(omega*input)+omega2*airyAsymptotic(omega2*input));return;
+        }
+        // Ai solves y''=z*y; only powers 0 and 1 modulo 3 are nonzero.
+        const Hypercomplex z=input, z3=(z*z)*z;
+        Hypercomplex a(DefaultType(0.35502805388781723926));
+        Hypercomplex b=z*Hypercomplex(DefaultType(-0.25881940379280679840));
+        Hypercomplex sum=a+b;
+        for(int k=0;k<200;++k){
+            int n=3*k;
+            a=(a*z3)/DefaultType((n+3)*(n+2));
+            b=(b*z3)/DefaultType((n+4)*(n+3));
+            sum=sum+a+b;
+            if(!sum.finite()|| (mag(a)<=SeriesTolerance*std::max(DefaultType(1),mag(sum))&&mag(b)<=SeriesTolerance*std::max(DefaultType(1),mag(sum))))break;
+        }
+        out=sum;
     }
     
 
@@ -1172,7 +1080,8 @@ public:
         const Hypercomplex& maxVal,
         const Hypercomplex& seed)
     {
-        unsigned int finalSeed = static_cast<unsigned int>(my_abs(seed.v[0]));
+        double seedValue=std::abs(double(seed.v[0]));
+        unsigned int finalSeed=std::isfinite(seedValue)?static_cast<unsigned int>(std::fmod(seedValue,4294967296.0)):0;
 
         static thread_local std::mt19937 generator;
         if (finalSeed < 1) {
@@ -1194,12 +1103,13 @@ public:
             }
 
             // Handle degenerate range
-            if (my_abs(b - a) < EPS) {
+            if (a == b) {
                 out.v[i] = a;
                 continue;
             }
-            dist.param(typename std::uniform_real_distribution<DefaultType>::param_type(a, b));
-            out.v[i] = dist(generator);
+            if(!std::isfinite(a)||!std::isfinite(b)){invalid(out);return;}
+            if(std::isfinite(b-a)){dist.param(typename std::uniform_real_distribution<DefaultType>::param_type(a,b));out.v[i]=dist(generator);}
+            else out.v[i]=std::lerp(a,b,std::uniform_real_distribution<DefaultType>()(generator));
         }
     }
     #endif

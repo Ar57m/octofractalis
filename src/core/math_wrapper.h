@@ -10,100 +10,35 @@
 #else
     #define HOST_DEVICE
     #include <cmath>
-    using namespace std;
 #endif
 
 
 #ifdef USE_FLOAT
     using DefaultType = float;
+#ifdef USE_CUDA
     constexpr DefaultType Max_flt = 1e38F;
+#endif
 #else
     using DefaultType = double;
+#ifdef USE_CUDA
     constexpr DefaultType Max_flt = 1e300;
+#endif
 #endif
 
 
-// Wrapper for abs (for DefaultTypes, use fabs)
-HOST_DEVICE inline DefaultType my_abs(DefaultType x) {
-    return fabs(x);
-}
-
-// Wrapper for floor
-HOST_DEVICE inline DefaultType my_floor(DefaultType x) {
-    return floor(x);
-}
-
-// Wrapper for sin
-HOST_DEVICE inline DefaultType my_sin(DefaultType x) {
-    return sin(x);
-}
-
-// Wrapper for cos
-HOST_DEVICE inline DefaultType my_cos(DefaultType x) {
-    return cos(x);
-}
-
-// Wrapper for cosh
-HOST_DEVICE inline DefaultType my_cosh(DefaultType x) {
-    return cosh(x);
-}
-
-// Wrapper for sinh
-HOST_DEVICE inline DefaultType my_sinh(DefaultType x) {
-    return sinh(x);
-}
-
-// Wrapper for sqrt
-HOST_DEVICE inline DefaultType my_sqrt(DefaultType x) {
-    return sqrt(x);
-}
-
-// Wrapper for pow (note: two arguments)
-HOST_DEVICE inline DefaultType my_pow(DefaultType x, DefaultType y) {
-    return pow(x, y);
-}
-
-// Wrapper for atan2 (argument order: y, x)
-HOST_DEVICE inline DefaultType my_atan2(DefaultType y, DefaultType x) {
-    return atan2(y, x);
-}
-
-// Wrapper for log
-HOST_DEVICE inline DefaultType my_log(DefaultType x) {
-    return log(x);
-}
-
-// Wrapper for exp
-HOST_DEVICE inline DefaultType my_exp(DefaultType x) {
-    return exp(x);
-}
-
-// Wrapper for swap (swaps two DefaultType values)
-HOST_DEVICE inline void my_swap(DefaultType &a, DefaultType &b) {
-    DefaultType tmp = a;
-    a = b;
-    b = tmp;
-}
-
-// Wrapper for round
-HOST_DEVICE inline DefaultType my_round(DefaultType x) {
-    return round(x);
-}
-
-// Wrapper for tgamma (gamma function)
-HOST_DEVICE inline DefaultType my_tgamma(DefaultType x) {
-    return tgamma(x);
-}
-
-// Wrapper for fmod (floating-point modulo)
-HOST_DEVICE inline DefaultType my_fmod(DefaultType x, DefaultType y) {
-    return fmod(x, y);
-}
-
-HOST_DEVICE inline DefaultType my_max(DefaultType x, DefaultType y) {
-    return x > y ? x : y;
-}
-
-
-
-
+template<class T> HOST_DEVICE inline T my_abs(T x) { return std::fabs(x); }
+template<class T> HOST_DEVICE inline T my_floor(T x) { return std::floor(x); }
+template<class T> HOST_DEVICE inline T my_sin(T x) { return std::sin(x); }
+template<class T> HOST_DEVICE inline T my_cos(T x) { return std::cos(x); }
+template<class T> HOST_DEVICE inline T my_cosh(T x) { return std::cosh(x); }
+template<class T> HOST_DEVICE inline T my_sinh(T x) { return std::sinh(x); }
+template<class T> HOST_DEVICE inline T my_sqrt(T x) { return std::sqrt(x); }
+template<class T> HOST_DEVICE inline T my_log(T x) { return std::log(x); }
+template<class T> HOST_DEVICE inline T my_exp(T x) { return std::exp(x); }
+template<class T> HOST_DEVICE inline T my_round(T x) { return std::round(x); }
+template<class T> HOST_DEVICE inline T my_tgamma(T x) { return std::tgamma(x); }
+template<class T> HOST_DEVICE inline T my_pow(T x,T y) { return std::pow(x,y); }
+template<class T> HOST_DEVICE inline T my_atan2(T x,T y) { return std::atan2(x,y); }
+template<class T> HOST_DEVICE inline T my_fmod(T x,T y) { return std::fmod(x,y); }
+template<class T> HOST_DEVICE inline void my_swap(T& a,T& b){T t=a;a=b;b=t;}
+template<class T> HOST_DEVICE inline T my_max(T a,T b){return a>b?a:b;}
