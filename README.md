@@ -15,229 +15,141 @@
 
 ## ✨ Overview
 
-**Octo Fractalis** is a C++20 fractal viewer designed for exploring Mandelbrot and Julia sets across multiple number systems:
+**Octo Fractalis** is a C++20 fractal explorer designed for exploring Mandelbrot and Julia sets across multiple number systems:
 
 - Complex (2D)
 - Quaternion (4D)
 - Octonion (8D)
 
-It supports **custom equations with arbitrary operators and functions**, and can run either as an interactive UI or a lightweight CLI.
-
 Tested on:
-- Windows 11 (MSVC)
-- Linux (Debian / Ubuntu)
+- Linux (Ubuntu)
 - Android (CLI mode on Termux)
 
 ---
 
 ## 🚀 Features
 
-- **Number Spaces:** Complex, Quaternion, Octonion
-- **Fractal Types:** Mandelbrot & Julia (fully customizable equations)
-- **Fast CPU Rendering:** OpenMP + SIMD (AVX2)
-- **Dual Modes:**
-  - UI (SDL3 + Dear ImGui + lodepng + stb_image.h)
-  - CLI (fast and minimal + lodepng + stb_image.h)
+- Custom equations with mathematical operators and functions.
+- Mandelbrot, Julia, Buddhabrot, Flame (light) and IFS rendering.
+- FP32, FP64 and 128/256/512-bit fractional fixed-point precision.
+- Multithreaded CPU rendering with OpenMP.
+- Interactive viewer, command-line renderer and hypercomplex calculator.
+- Custom palettes, progressive previews and PNG export with embedded parameters.
 
 ---
 
 ## 🖼️ Preview
 
-### UI (Work in Progress)
+### User Interface
+
 <div align="center">
-  <img height="220" src="https://github.com/user-attachments/assets/5a01b252-a7f5-42e1-8744-87e41a4dc478" alt="UI preview"/>
+  <img width="800" alt="Octo Fractalis interface" src="https://github.com/user-attachments/assets/6df03f20-aae6-49ac-b1f2-ef1161ecca87" />
 </div>
 
-### Fractals (Examples)
+### Fractal Examples
+
 <div align="center">
 
-| Mandelbrot | Julia |
-|-----------|--------|
-| <img src="https://github.com/user-attachments/assets/e95b62f9-6d14-43a9-9ea7-a4dc8d0c4854" height="220"/> | <img src="https://github.com/user-attachments/assets/a47a0065-5d0f-4c57-b82b-9a18229db6c4" height="220"/> |
+| Mandelbrot | Buddhabrot |
+|:---:|:---:|
+| <img src="https://github.com/user-attachments/assets/db3df0e4-69dc-4fc8-9fb3-00f4e6a8d408" width="360"/> | <img src="https://github.com/user-attachments/assets/6b60766a-45e1-47ff-8575-6d2b2650a929" width="360"/> |
+| `z*z+c` | `z*z+c` |
+| **Light Flame** | **IFS** |
+| <img src="https://github.com/user-attachments/assets/1751ceec-be6c-4569-8276-52e4b84c26b9" width="360"/> | <img src="https://github.com/user-attachments/assets/8d1f87af-7cd2-48a2-b9d2-d7c091c375dc" width="360"/> |
+| `sin(z*z)+c` | `default IFS preset` |
 
 </div>
 
 ---
 
-## 📥 Prebuilt Binaries
+## 📥 Downloads
 
-Precompiled builds are available in the Releases section:
+Download the latest build from [GitHub Releases](https://github.com/Ar57m/octofractalis/releases).
 
-👉 https://github.com/Ar57m/octofractalis/releases
+- Windows x64: `.zip`
+- Linux x64: `.tar.gz`
 
-### Downloads
+Extract the entire archive and run `octofractalis.exe` on Windows or `./octofractalis` on Linux. Keep the included resource folders.
 
-- **Windows (x64)** → `octofractalis-win-x64.zip`
-- **Linux (x64)** → `octofractalis-linux-x64.tar.gz`
+## 🔧 Building from source
 
-> These builds are compiled for 64-bit systems.  
-> If they don't run on your machine, try building from source.
+Requires a C++20 compiler, CMake 3.21+ and Git. OpenMP is optional. SDL3 and Dear ImGui are required only for the graphical viewer and can be fetched automatically.
 
----
-
-## 🚀 Quick Start (No Build Required)
-
-1. Download the archive for your platform  
-2. Extract it  
-3. Run `octofractalis.exe` (Windows) or `./octofractalis` (Linux)
----
-
-## 📦 Installation
-
-### 1. Clone the Repository
-
-> ⚠️ This project uses submodules (ImGui). You **must** include them if you want to compile the UI mode.
-
-```bash
-git clone --recurse-submodules https://github.com/Ar57m/octofractalis
+```sh
+git clone https://github.com/Ar57m/octofractalis
 cd octofractalis
-````
-
-If you already cloned:
-
-```bash
-git submodule update --init --recursive
 ```
 
----
+### Linux
 
-## 🔧 Dependencies
-
-### Required
-
-* C++20 compiler
-
-  * GCC / Clang (Linux / Termux)
-  * MSVC (2019 tested on Windows)
-* OpenMP support
-
-### UI Only
-
-* SDL3
-
-#### Windows
-
-Place the prebuilt SDL3 lib folder inside:
-
-```
-libs/
+```sh
+sudo apt install build-essential cmake git
+bash build.sh
 ```
 
-#### Linux
+For the graphical viewer, install the [SDL3 build dependencies](https://wiki.libsdl.org/SDL3/README-linux#build-dependencies) if needed.
 
-The build script will automatically compile SDL3 if not found.
+### Windows
 
-But make sure you have:
-
-```bash
-sudo apt install build-essential cmake
-```
-
----
-
-## 🧱 Building
-
-### 🖥️ Windows (MSVC)
-
-Run inside a **Developer Command Prompt**:
-
-#### UI version using double
+Run from a Visual Studio Developer Command Prompt with C++ build tools, CMake and Git installed:
 
 ```bat
 build.bat
 ```
 
-#### CLI version using double
+### Android (Termux)
 
-```bat
-build.bat --cli
+```sh
+pkg install clang cmake make git
+bash build.sh --cli
 ```
 
----
+### Build options
 
-### 🐧 Linux (Debian / Ubuntu)
+| Option | Description |
+| --- | --- |
+| `--portable` | Baseline CPU compatibility (default) |
+| `--native` | Optimize for the build machine's CPU |
+| `--cli` | Build without the graphical viewer |
+| `--package` | Create a release archive in `dist/` |
+| `--offline` | Disable automatic dependency downloads |
 
-```bash
-chmod +x build.sh
+Portable builds target the same architecture without machine-specific CPU tuning. Linux binaries still require a compatible system C library. Native builds may not run on older CPUs.
+
+### Windows cross-build from Linux
+
+```sh
+sudo apt install cmake ninja-build git gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+bash build-windows.sh
 ```
 
-#### UI version
+## ▶️ Usage
 
-```bash
-./build.sh
+Executables built from source are located under `build/<preset>/bin`. On Windows, use the corresponding `.exe` files.
+
+From an extracted release directory:
+
+```sh
+./octofractalis
+./octofractalis-cli --preset mandelbrot
+./octofractalis-cli --help
+./octofractalis-calculator
 ```
 
-#### CLI version
+The viewer includes presets and an expression guide. Saved JSON files and PNG images containing fractal parameters can be loaded again.
 
-```bash
-./build.sh --cli
-```
+The calculator supports all three number spaces and five precision modes. Use `:full` or `:scientific` to change the display format, and `exit` to quit. Use `--plain` if your terminal does not support interactive editing.
 
----
+See the [Expression Reference](EXPRESSION_REFERENCE.md) for supported syntax and functions.
 
-### 📱 Android (Termux)
-
-CLI mode is recommended:
-
-```bash
-pkg install build-essential cmake
-
-chmod +x build.sh
-./build.sh --cli
-```
-
----
-
-## ⚙️ Build Flags
-
-| Flag       | Description                           |
-| ---------- | ------------------------------------- |
-| `--cpu`    | CPU mode (default)                    |
-| `--cli`    | No UI binary               |
-| `--float`  | 32-bit precision (faster, less depth) |
-| `--double` | 64-bit precision (default)            |
-| `--share`  | Portable binary (no AVX2, runs on older CPUs) |
-
----
-
-## ▶️ Running
-
-### UI
-
-```bash
-./octofractalis      # Linux
-octofractalis.exe    # Windows
-```
-
-### CLI
-
-```bash
-./octofractalis-cli
-octofractalis-cli.exe
-```
-
-CLI help:
-
-```bash
-./octofractalis-cli -h
-octofractalis-cli.exe -h
-```
-
----
-
-## 🧠 Notes
-
-* Deep zooms are limited by floating-point precision
-* `float` = faster, less stable
-* `double` = slower, much deeper zoom
-* AVX2 is enabled by default (disable with `--share`)
-
----
+**Note:** IFS and adaptive sampling require FP32 or FP64. Fixed-point precision is available for escape-time, Buddhabrot and Flame (light) rendering, with uniform world sampling instead of adaptive sampling in fixed-point Buddhabrot.
 
 ## 💸 Support
 
 If you find this project useful:
 
-```
-0x190ac445974a989a87dd223f212a76ca0090c804
-```
+`0x190ac445974a989a87dd223f212a76ca0090c804`
+
+## License
+
+[GPL-3.0](LICENSE)
