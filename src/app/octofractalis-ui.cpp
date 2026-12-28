@@ -1,5 +1,7 @@
 #include <csignal>
 #include "resource_paths.h"
+#include "memory_policy.h"
+#include <memory>
 #include <unordered_map>
 
 #include <SDL3/SDL.h>
@@ -11,11 +13,13 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "core/app_core.h"
+#include "preview_validation.h"
+#include "preview_cache.h"
 #include "expression_help.h"
 #include "core/fractal_interface.h"
 
 
-const char* APP_VERSION = "v0.8.0";
+const char* APP_VERSION = "v0.8.1";
 
 static SDL_Window* g_window = nullptr;
 static SDL_Renderer* g_renderer = nullptr;
@@ -39,12 +43,14 @@ enum class PendingAction : uint8_t {
 // Replace g_hasNewFile with this:
 static std::atomic<PendingAction> g_pendingAction{PendingAction::None};
 static char g_pendingPathBuffer[2048];
+static std::mutex g_pendingPathMutex;
 
 static void SDLCALL OpenFileCallback(
     void* userdata, 
     const char* const* files, 
     int
 ) {
+    std::lock_guard lock(g_pendingPathMutex);
     // Only accept a file if we aren't already processing one
     if (files && files[0] && g_pendingAction.load() == PendingAction::None) {
         
@@ -81,11 +87,17 @@ void ToggleFullscreen() {
     SDL_SetWindowFullscreen(g_window, g_isFullscreen);
 }
 
-bool ResizeFractalTexture(int w,int h){
-    if(w<1||h<1)return false;
-    if(w==g_currentTexW&&h==g_currentTexH&&g_pFractalTexture)return true;
+bool UploadFractalTexture(int w,int h,const uint8_t* pixels){
+    if(w<1||h<1||!pixels)return false;
+    if(w==g_currentTexW&&h==g_currentTexH&&g_pFractalTexture){
+        if(SDL_UpdateTexture(g_pFractalTexture,nullptr,pixels,w*4))return true;
+        g_runtime.setError(SDL_GetError());return false;
+    }
     auto* texture=SDL_CreateTexture(g_renderer,SDL_PIXELFORMAT_ABGR8888,SDL_TEXTUREACCESS_STREAMING,w,h);
     if(!texture){g_runtime.setError(SDL_GetError());return false;}
+    if(!SDL_UpdateTexture(texture,nullptr,pixels,w*4)){
+        g_runtime.setError(SDL_GetError());SDL_DestroyTexture(texture);return false;
+    }
     if(g_pFractalTexture)SDL_DestroyTexture(g_pFractalTexture);
     g_pFractalTexture=texture;g_currentTexW=w;g_currentTexH=h;return true;
 }
@@ -197,39 +209,20 @@ static bool StepSlider(const char* label,int& value,std::vector<int> levels,int 
     return false;
 }
 
-void AsyncRenderThread(std::vector<uint32_t> pO, std::vector<uint32_t> pL, int w, int h, AppState s) {
-    g_runtime.isAsyncRendering = true;
-
-    auto start=std::chrono::steady_clock::now();
+void AsyncRenderThread(std::vector<uint32_t> pO,std::vector<uint32_t> pL,int w,int h,AppState s,
+        std::string errorKey,octo_preview::Cache& cache){
+    g_runtime.isAsyncRendering=true;
     try{
-        if(w<=0||h<=0||w>16384||h>16384||uint64_t(w)*h>67108864)throw std::invalid_argument("invalid render size");
-        std::vector<uint8_t> rgba(size_t(w)*h*4);
-        std::vector<LightPixel> density;std::vector<FlameRGB> ifsDensity;DensityProposal proposal;
-        bool ref=s.render_type==RenderType::IFS&&s.orbit.ifsChains>0;
-        bool progressive=s.orbit.progressive && s.render_type!=RenderType::Normal;
-        int total=progressive?(ref?s.orbit.ifsChains:s.orbit.samples):1;
-        int completed=0,batch=ref?8192:1;
-        while(completed<total&&!g_runtime.renderStopFlag){
-            AppState pass=s;
-            if(progressive){if(ref){pass.orbit.ifsChains=std::min(batch,total-completed);pass.orbit.chainOffset=completed;}else{pass.orbit.samples=std::min(batch,total-completed);pass.orbit.sampleOffset=completed;}}
-            RenderImage(rgba.data(),pO,pL,w,h,pass,g_runtime.renderStopFlag,progressive?&density:nullptr,progressive?&ifsDensity:nullptr,&proposal);
-            if(g_runtime.renderStopFlag)break;
-            {
-                std::lock_guard lock(g_runtime.renderBufferMutex);
-                g_runtime.asyncRgbaBuf.swap(rgba);
-                g_runtime.renderedState=s;
-                g_runtime.renderedState.renderWidth=w;g_runtime.renderedState.renderHeight=h;
-                g_runtime.renderedState.renderResMultiplier=1;g_runtime.renderedState.previewPercent=100;
-                if(progressive){if(ref)g_runtime.renderedState.orbit.ifsChains=completed+pass.orbit.ifsChains;else g_runtime.renderedState.orbit.samples=completed+pass.orbit.samples;}
-                g_runtime.renderedW=w;g_runtime.renderedH=h;
-                g_runtime.lastGenTime=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-                g_runtime.renderBufferReady=true;
-            }
-            rgba.resize(size_t(w)*h*4);
-            completed+=progressive?(ref?pass.orbit.ifsChains:pass.orbit.samples):1;batch=std::min(batch*2,100000000);
-        }
-    }catch(const std::exception& e){g_runtime.setError(e.what());}
-    g_runtime.isAsyncRendering = false;
+        octo_preview::render(s,w,h,pO,pL,g_runtime.renderStopFlag,&cache,[&](octo_preview::Frame frame){
+            std::lock_guard lock(g_runtime.renderBufferMutex);
+            g_runtime.asyncRgbaBuf=std::move(frame.pixels);
+            g_runtime.renderedState=std::move(frame.state);
+            g_runtime.renderedW=w;g_runtime.renderedH=h;
+            g_runtime.lastGenTime=frame.milliseconds;
+            g_runtime.renderBufferReady=true;
+        });
+    }catch(const std::exception& e){if(!g_runtime.renderStopFlag)g_runtime.setPreviewError(e.what(),errorKey);}
+    g_runtime.isAsyncRendering=false;
 }
 
 void CleanupAndExit() {
@@ -294,6 +287,8 @@ static int ExpressionFilter(ImGuiInputTextCallbackData* data)
 
 
 int main(int, char** argv) {
+    octo_memory::configureViewer();
+    octo_memory::IdleRelease memoryRelease;
     std::signal(SIGINT, SignalHandler);  // Catch Ctrl+C
     std::signal(SIGTERM, SignalHandler); // Catch termination
 
@@ -305,10 +300,10 @@ int main(int, char** argv) {
     }
 
     g_window = SDL_CreateWindow("OCTO FRACTALIS", state.winWidth, state.winHeight, SDL_WINDOW_RESIZABLE);
-    if (!g_window) return -1;
+    if (!g_window){SDL_Quit();return -1;}
 
     g_renderer = SDL_CreateRenderer(g_window, nullptr);
-    if (!g_renderer) return -1;
+    if (!g_renderer){SDL_DestroyWindow(g_window);SDL_Quit();return -1;}
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -360,10 +355,22 @@ int main(int, char** argv) {
     
     static std::string g_NotificationText = "";
     static uint64_t g_NotificationExpireTime = 0;
+    bool notificationError=false;
+    PreviewValidation validation;
+    octo_preview::Cache previewCache;
+    std::string actionErrorKey,previewError,previewAttemptKey;
+    auto stateKey=[&](){
+        try{return SaveState(state);}catch(const std::exception&){return std::string("invalid state");}
+    };
+    auto notify=[&](std::string text,bool error=false){
+        g_NotificationText=std::move(text);notificationError=error;
+        g_NotificationExpireTime=SDL_GetTicks()+(error?2200:3500);
+        actionErrorKey=error?stateKey():std::string{};
+    };
 
     bool done = false;
     AppState displayedState;
-    std::vector<uint8_t> displayedPixels;
+    std::shared_ptr<const std::vector<uint8_t>> displayedPixels;
     bool hasDisplayed=false;
     while (!done) {
         if (g_SignalExitRequested) done = true;
@@ -380,6 +387,7 @@ int main(int, char** argv) {
 
                 if (path && path[0] != '\0') {
                     std::string droppedPath = path;
+                    memoryRelease.noteWork();
                     float dropX = event.drop.x;
                     float dropY = event.drop.y;
 
@@ -390,15 +398,12 @@ int main(int, char** argv) {
                             regenPalettes();
                             state.needsRender = true;
 
-                            g_NotificationText =
-                                "Extracted palette from image.";
+                            notify("Extracted palette from image.");
                         } else {
-                            g_NotificationText =
-                                "Palette extraction skipped.";
+                            notify("Palette extraction skipped.",true);
                         }
 
-                        g_NotificationExpireTime =
-                            SDL_GetTicks() + 3500;
+
 
                     }else {
                         // FRACTAL VIEW DROP (Left Side / Full Screen)
@@ -416,14 +421,14 @@ int main(int, char** argv) {
                                 ? droppedPath
                                 : droppedPath.substr(lastSlash + 1);
 
-                            g_NotificationText = "Loaded View: " + filename;
-                            g_NotificationExpireTime = SDL_GetTicks() + 3500;
+                            notify("Loaded View: " + filename);
+
 
                             regenPalettes();
                             state.needsRender = true;
                         } else {
-                            g_NotificationText = "Failed to load file!";
-                            g_NotificationExpireTime = SDL_GetTicks() + 3500;
+                            notify("Failed to load file!",true);
+
                         }
                     }
                 }
@@ -439,7 +444,7 @@ int main(int, char** argv) {
         if (!io.WantTextInput && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId) && (ImGui::IsKeyPressed(ImGuiKey_Enter)||ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))) state.needsRender = true;
 
         bool ctrl = ImGui::GetIO().KeyCtrl;
-        if (!io.WantTextInput && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId) && !g_runtime.saveTask.active && ctrl && ImGui::IsKeyPressed(ImGuiKey_S)) {
+        if (!io.WantTextInput && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId) && !g_runtime.saveTask.active && ctrl && ImGui::IsKeyPressed(ImGuiKey_S)&&validation.update(state).empty()) {
             g_runtime.saveTask.active = true;
 
             g_runtime.renderStopFlag.store(true, std::memory_order_relaxed);
@@ -453,7 +458,8 @@ int main(int, char** argv) {
 
             g_runtime.saveStopFlag.store(false, std::memory_order_relaxed);
 
-            g_runtime.saveThread = std::thread(
+            memoryRelease.noteWork();
+            try{g_runtime.saveThread = std::thread(
                 SavePNGThread,
                 palOut, palLake,
                 state.renderWidth * state.renderResMultiplier,
@@ -461,20 +467,26 @@ int main(int, char** argv) {
                 state,
                 std::ref(g_runtime),
                 img_folder
-            );
+            );}catch(const std::exception& e){g_runtime.saveTask.active=false;g_runtime.setError(e.what());}
         }
         SDL_GetWindowSize(g_window, &state.winWidth, &state.winHeight);
 
         const int viewW=std::max(1,state.winWidth-(state.showGUI?state.guiWidth:0)),viewH=std::max(1,state.winHeight);
 
         // Buttons file handling
-        PendingAction action = g_pendingAction.load(std::memory_order_acquire);
+        PendingAction action;
+        std::string selectedPath;
+        {
+            std::lock_guard lock(g_pendingPathMutex);
+            action=g_pendingAction.load(std::memory_order_relaxed);
+            if(action!=PendingAction::None){
+                selectedPath=g_pendingPathBuffer;
+                g_pendingAction.store(PendingAction::None,std::memory_order_relaxed);
+            }
+        }
 
         if (action != PendingAction::None) {
-            std::string selectedPath = g_pendingPathBuffer;
-            
-            // Reset the flag immediately so we don't double-process
-            g_pendingAction.store(PendingAction::None, std::memory_order_relaxed);
+            memoryRelease.noteWork();
 
             // Stop and join the render thread safely before messing with data
             g_runtime.renderStopFlag.store(true, std::memory_order_relaxed);
@@ -492,25 +504,25 @@ int main(int, char** argv) {
                         ? selectedPath
                         : selectedPath.substr(lastSlash + 1);
 
-                    g_NotificationText = "Loaded View: " + filename;
+                    notify("Loaded View: " + filename);
                     regenPalettes();
                     state.needsRender = true;
                 }
                 else {
-                    g_NotificationText = "Failed to load file!";
+                    notify("Failed to load file!",true);
                 }
-                g_NotificationExpireTime = SDL_GetTicks() + 3500;
+
             }
             else if (action == PendingAction::ExtractPalette) {
                 if (ApplyPaletteExtraction(state, selectedPath)) {
                     regenPalettes();
                     state.needsRender = true;
-                    g_NotificationText = "Extracted palette from image.";
+                    notify("Extracted palette from image.");
                 } 
                 else {
-                    g_NotificationText = "Palette extraction skipped.";
+                    notify("Palette extraction skipped.",true);
                 }
-                g_NotificationExpireTime = SDL_GetTicks() + 3500;
+
             }
         }
 
@@ -541,30 +553,44 @@ int main(int, char** argv) {
             if(interacting){g_runtime.lastInteractionTime=ImGui::GetTime();if(state.realtimeExpression)state.needsRender=true;g_runtime.renderStopFlag=true;}
         }
 
-        if (auto error=g_runtime.takeError();!error.empty()){fprintf(stderr,"UI error: %s\n",error.c_str());g_NotificationText=error;g_NotificationExpireTime=SDL_GetTicks()+6000;}
+        if (auto error=g_runtime.takeError();!error.empty()){fprintf(stderr,"UI error: %s\n",error.c_str());notify(error,true);}
+        if(auto error=g_runtime.takePreviewError();!error.message.empty()){
+            if(error.key==previewAttemptKey&&error.key==stateKey())previewError=std::move(error.message);
+        }
+        if(!previewError.empty()&&previewAttemptKey!=stateKey())previewError.clear();
+        if(notificationError&&!g_NotificationText.empty()&&actionErrorKey!=stateKey())g_NotificationText.clear();
         if (g_runtime.renderBufferReady) {
             std::lock_guard lock(g_runtime.renderBufferMutex);
-            if(ResizeFractalTexture(g_runtime.renderedW,g_runtime.renderedH)){
-                if(SDL_UpdateTexture(g_pFractalTexture,nullptr,g_runtime.asyncRgbaBuf.data(),g_runtime.renderedW*4)){
-                    displayedState=g_runtime.renderedState;
-                    displayedPixels=std::move(g_runtime.asyncRgbaBuf);hasDisplayed=true;
-                }else g_runtime.setError(SDL_GetError());
-            }
+            try{
+                auto nextState=g_runtime.renderedState;
+                auto pixels=std::move(g_runtime.asyncRgbaBuf);
+                if(pixels&&pixels->size()==size_t(g_runtime.renderedW)*g_runtime.renderedH*4&&UploadFractalTexture(g_runtime.renderedW,g_runtime.renderedH,pixels->data())){
+                    displayedState=std::move(nextState);
+                    displayedPixels=std::move(pixels);hasDisplayed=true;
+                    if(!previewError.empty()&&previewAttemptKey==stateKey())previewError.clear();
+                }
+            }catch(const std::exception& e){g_runtime.setError(e.what());}
+            g_runtime.asyncRgbaBuf.reset();
             g_runtime.renderBufferReady=false;
+        }
+        if(!g_runtime.isAsyncRendering&&g_runtime.renderThread.joinable()){
+            g_runtime.renderThread.join();memoryRelease.noteWork();
         }
         // Safe cleanup of finished save thread
         if(!g_runtime.saveTask.active&&g_runtime.saveThread.joinable()){
-            g_runtime.saveThread.join();
+            g_runtime.saveThread.join();memoryRelease.noteWork();
             if(!g_runtime.saveTask.filename.empty()){
-                g_NotificationText="Saved "+std::filesystem::path(g_runtime.saveTask.filename).filename().string();
-                g_NotificationExpireTime=SDL_GetTicks()+3500;g_runtime.saveTask.filename.clear();
+                notify("Saved "+std::filesystem::path(g_runtime.saveTask.filename).filename().string());
+                g_runtime.saveTask.filename.clear();
             }
         }
 
-        if(state.needsRender && g_runtime.isAsyncRendering)g_runtime.renderStopFlag.store(true);
+        memoryRelease.poll(g_runtime.renderThread.joinable()||g_runtime.saveThread.joinable());
+        const auto& inputError=validation.update(state);
+        if((state.needsRender||!inputError.empty()) && g_runtime.isAsyncRendering)g_runtime.renderStopFlag.store(true);
         // 2. Trigger a new background render if needed and thread is idle
         bool debounceTimeout = (ImGui::GetTime() - g_runtime.lastInteractionTime > 0.25);
-        if (state.needsRender && !interacting && debounceTimeout && !g_runtime.isAsyncRendering && !g_runtime.saveTask.active) {
+        if (state.needsRender && inputError.empty() && !interacting && debounceTimeout && !g_runtime.isAsyncRendering && !g_runtime.saveTask.active) {
             // Clean up the previous thread handle if it finished
             if (g_runtime.renderThread.joinable()) {
                 g_runtime.renderStopFlag.store(true, std::memory_order_relaxed); // tell it to stop
@@ -573,11 +599,12 @@ int main(int, char** argv) {
             state.needsRender = false;
             g_runtime.renderStopFlag.store(false, std::memory_order_relaxed);
 
-            g_runtime.isAsyncRendering=true;
+            g_runtime.isAsyncRendering=true;memoryRelease.noteWork();
             int pw=std::max(1,state.renderWidth*state.previewPercent/100),ph=std::max(1,state.renderHeight*state.previewPercent/100);
+            previewAttemptKey=stateKey();
             AppState snapshot=state;
             if(!snapshot.aspectWidth){snapshot.aspectWidth=state.renderWidth;snapshot.aspectHeight=state.renderHeight;}
-            try{g_runtime.renderThread=std::thread(AsyncRenderThread,palOut,palLake,pw,ph,snapshot);}
+            try{g_runtime.renderThread=std::thread(AsyncRenderThread,palOut,palLake,pw,ph,snapshot,previewAttemptKey,std::ref(previewCache));}
             catch(const std::exception& e){g_runtime.isAsyncRendering=false;g_runtime.setError(e.what());}
         }
 
@@ -652,40 +679,19 @@ int main(int, char** argv) {
                 buf
             );
         }
-        if (!g_NotificationText.empty() && SDL_GetTicks() < g_NotificationExpireTime) {
-            ImDrawList* d = ImGui::GetBackgroundDrawList();
-            ImVec2 textSize = ImGui::CalcTextSize(g_NotificationText.c_str());
-            
-            float pad = 10.0f;
-            ImVec2 pos = ImVec2(pad, pad); // Top-left placement
-
-            // Background capsule container
-            d->AddRectFilled(
-                pos,
-                ImVec2(pos.x + textSize.x + pad * 2.0f, pos.y + textSize.y + pad),
-                IM_COL32(5, 5, 10, 220), // Deep space blue/black matching your UI
-                4.0f                     // Rounded corners
-            );
-
-            // Subtle colored border highlight to catch the eye beautifully
-            d->AddRect(
-                pos,
-                ImVec2(pos.x + textSize.x + pad * 2.0f, pos.y + textSize.y + pad),
-                IM_COL32(0, 255, 200, 100), // Soft cyan glow
-                4.0f,
-                0,
-                1.0f
-            );
-
-            // Notification text
-            d->AddText(
-                ImVec2(pos.x + pad, pos.y + pad * 0.5f),
-                IM_COL32(0, 255, 200, 255), // Bright Cyan/Teal
-                g_NotificationText.c_str()
-            );
-        } else if (!g_NotificationText.empty()) {
-            // Clear string when expired so we don't evaluate CalcTextSize every frame
-            g_NotificationText = "";
+        if(SDL_GetTicks()>=g_NotificationExpireTime)g_NotificationText.clear();
+        const bool showError=!inputError.empty()||!previewError.empty()||notificationError;
+        const auto& notice=!inputError.empty()?inputError:previewError.empty()?g_NotificationText:previewError;
+        if(!notice.empty()){
+            ImDrawList* d=ImGui::GetBackgroundDrawList();
+            const float pad=10.0f,wrap=std::max(32.0f,float(viewW)-4*pad);
+            ImVec2 pos(pad,pad);
+            ImVec2 textSize=ImGui::CalcTextSize(notice.c_str(),nullptr,false,wrap);
+            ImVec2 end(pos.x+textSize.x+2*pad,pos.y+textSize.y+pad);
+            ImU32 color=showError?IM_COL32(255,80,80,255):IM_COL32(0,255,200,255);
+            d->AddRectFilled(pos,end,IM_COL32(5,5,10,220),4);
+            d->AddRect(pos,end,color,4);
+            d->AddText(ImGui::GetFont(),ImGui::GetFontSize(),ImVec2(pos.x+pad,pos.y+pad*.5f),color,notice.c_str(),nullptr,wrap);
         }
         if (g_runtime.saveTask.active) {
             ImGui::OpenPopup("EXPORTING");
@@ -719,13 +725,11 @@ int main(int, char** argv) {
             
             ImGui::Separator();
 
-            float footerHeight = 112.0f;
-            ImGui::BeginChild("##scroll", ImVec2(0, -footerHeight), true);
 
             float bw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
             if (ImGui::Button("RESET VIEW", ImVec2(bw, 30))) state.ResetView();
             ImGui::SameLine();
-            if (ImGui::Button("RESET ALL", ImVec2(bw, 30))) {state.ResetAll();regenPalettes();g_runtime.renderStopFlag=true;}
+            if (ImGui::Button("RESET ALL", ImVec2(bw, 30))) {state.ResetAll();previewCache.clear();memoryRelease.noteWork();regenPalettes();g_runtime.renderStopFlag=true;}
             if (ImGui::Button("SAVE JSON", ImVec2(bw, 30))) {
                 std::string jsonPath =
                     MakeTimestampFilename(jsonFolder, "state", "json");
@@ -759,6 +763,9 @@ int main(int, char** argv) {
                 }
                 ImGui::EndCombo();
             }
+            ImGui::Separator();
+            const float footerHeight=112.0f;
+            ImGui::BeginChild("##scroll",ImVec2(0,-footerHeight),true);
             if (ImGui::CollapsingHeader("ENGINE", ImGuiTreeNodeFlags_DefaultOpen)) {
                 bool changed = false;
                 static const char* modes[] = {
@@ -835,7 +842,7 @@ int main(int, char** argv) {
                 if(densityMode){
                     ImGui::Separator();
                     if(ifs)changed|=StepSlider("Chains",state.orbit.ifsChains,{2048,8192,32768,131072,524288,2097152,8388608,33554432});
-                    if(!ifs||state.orbit.ifsChains==0)changed|=StepSlider("Samples / pixel",state.orbit.samples,{1,2,4,8,16,32,64,128});
+                    if(!ifs||state.orbit.ifsChains==0)changed|=StepSlider("Samples/px",state.orbit.samples,{1,2,4,8,16,32,64,128});
                     changed|=StepSlider("Burn-in",state.orbit.burnIn,{0,1,2,4,8,16,32,64,128,256,512,1024,state.iterations-1},state.iterations-1);
                     const char* domains[]={"Viewport","World","Adaptive world"};
                     if(ifs)changed|=ImGui::Combo("Seed domain",&state.orbit.ifsSampling,domains,3);
@@ -889,6 +896,8 @@ int main(int, char** argv) {
                     }
                     changed|=ImGui::InputScalar("Seed",ImGuiDataType_U32,&state.orbit.seed);
                 }
+                if(algorithm==0&&state.expressionStorage[0].find("rand")!=std::string::npos)
+                    changed|=ImGui::InputScalar("Seed",ImGuiDataType_U32,&state.orbit.seed);
                 if(state.exact.fractionBits&&ImGui::TreeNode("Exact camera")){
                     changed|=EditExact("Center X",state,&ExactSettings::x);
                     changed|=EditExact("Center Y",state,&ExactSettings::y);
@@ -904,9 +913,18 @@ int main(int, char** argv) {
                 if(ImGui::InputInt("CPU threads",&state.cpuThreads,1,2))state.cpuThreads=std::clamp(state.cpuThreads,0,std::max(1,omp_get_num_procs()));
                 if(ImGui::IsItemHovered())ImGui::SetTooltip("0 = automatic. Applies to the next render.");
                 #endif
-                if(g_runtime.isAsyncRendering){
-                    if(ImGui::Button("STOP PREVIEW",ImVec2(-1,0))){state.needsRender=false;g_runtime.renderStopFlag=true;}
-                }else if(ImGui::Button("RENDER PREVIEW",ImVec2(-1,0)))state.needsRender=true;
+                if(ImGui::TreeNode("Preview cache")){
+                    auto stats=previewCache.stats();
+                    bool enabled=stats.enabled;
+                    if(ImGui::Checkbox("Reuse previews",&enabled)){previewCache.setEnabled(enabled);memoryRelease.noteWork();}
+                    ImGui::SameLine();
+                    if(ImGui::Button("Clear cache")){previewCache.clear();memoryRelease.noteWork();}
+                    stats=previewCache.stats();
+                    ImGui::Text("%.1f / 32 MiB",double(stats.rawBytes+stats.imageBytes)/(1024*1024));
+                    if(ImGui::IsItemHovered())ImGui::SetTooltip("Completed preview data only. Does not affect full PNG renders.");
+                    ImGui::TreePop();
+                }
+
             }
 
             if(ImGui::CollapsingHeader("RESOLUTION")){
@@ -1225,21 +1243,32 @@ int main(int, char** argv) {
 
             ImGui::Text("Export: %d x %d",state.renderWidth*state.renderResMultiplier,state.renderHeight*state.renderResMultiplier);
             ImGui::BeginDisabled(!hasDisplayed);
-            if(ImGui::Button("SAVE PREVIEW",ImVec2(-1,24))&&hasDisplayed){
+            if(ImGui::Button("SAVE PREVIEW",ImVec2(bw_footer,24))&&hasDisplayed){
                 if(g_runtime.saveThread.joinable())g_runtime.saveThread.join();
                 g_runtime.saveTask.active=true;g_runtime.saveStopFlag=false;
-                g_runtime.saveThread=std::thread([pixels=displayedPixels,snapshot=displayedState,img_folder](){
+                memoryRelease.noteWork();
+                try{g_runtime.saveThread=std::thread([pixels=displayedPixels,snapshot=displayedState,img_folder](){
                     try{
                         auto file=MakeTimestampFilename(img_folder);
-                        if(!save_png_with_json(file,pixels,snapshot.renderWidth,snapshot.renderHeight,SaveState(snapshot,file)))throw std::runtime_error("preview PNG save failed");
+                        if(!save_png_with_json(file,*pixels,snapshot.renderWidth,snapshot.renderHeight,SaveState(snapshot,file)))throw std::runtime_error("preview PNG save failed");
                         g_runtime.saveTask.filename=file;
                     }catch(const std::exception& e){g_runtime.setError(e.what());}
                     g_runtime.saveTask.active=false;
-                });
+                });}catch(const std::exception& e){g_runtime.saveTask.active=false;g_runtime.setError(e.what());}
             }
             ImGui::EndDisabled();
             if(hasDisplayed&&ImGui::IsItemHovered())ImGui::SetTooltip("Save displayed %d x %d image, with its original parameters",displayedState.renderWidth,displayedState.renderHeight);
 
+            ImGui::SameLine();
+            if(g_runtime.isAsyncRendering||(state.needsRender&&inputError.empty())){
+                if(ImGui::Button("STOP PREVIEW",ImVec2(bw_footer,24))){state.needsRender=false;g_runtime.renderStopFlag=true;}
+            }else{
+                ImGui::BeginDisabled(!inputError.empty());
+                if(ImGui::Button("RENDER PREVIEW",ImVec2(bw_footer,24)))state.needsRender=true;
+                ImGui::EndDisabled();
+            }
+
+            ImGui::BeginDisabled(!inputError.empty());
             if (ImGui::Button("SAVE PNG", ImVec2(bw_footer, 40))) {
                 if (!g_runtime.saveTask.active) {
                     g_runtime.saveTask.active = true;
@@ -1255,7 +1284,8 @@ int main(int, char** argv) {
 
                     g_runtime.saveStopFlag.store(false, std::memory_order_relaxed);
 
-                    g_runtime.saveThread = std::thread(
+                    memoryRelease.noteWork();
+                    try{g_runtime.saveThread = std::thread(
                         SavePNGThread,
                         palOut, palLake,
                         state.renderWidth * state.renderResMultiplier,
@@ -1263,9 +1293,10 @@ int main(int, char** argv) {
                         state,
                         std::ref(g_runtime),
                         img_folder
-                    );
+                    );}catch(const std::exception& e){g_runtime.saveTask.active=false;g_runtime.setError(e.what());}
                 }
             }
+            ImGui::EndDisabled();
             ImGui::SameLine();
 
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.3f, 0, 0, 1));

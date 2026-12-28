@@ -66,6 +66,12 @@
 
 #ifndef USE_CUDA
 
+struct EscapePixel {
+    double norm=0;
+    uint16_t iteration=0;
+    bool notEscaped=false;
+};
+
 inline void update_output(uint8_t* output, const uint32_t* array_top_colors_outside, const uint32_t* array_top_colors_lake, const double temp,
                 const uint16_t width, const uint16_t iteration, const uint16_t x, const uint16_t y,
                 const bool& not_escaped, const int top_colors_outside, const int top_colors_lake, const bool lake, const bool lya) {
@@ -153,7 +159,7 @@ inline void runFractalCPU(
     int top_colors_outside, int top_colors_lake,
     const double* z_initial,
     double* input_array,
-    uint32_t array_size)
+    uint32_t array_size,uint32_t seed=1,EscapePixel* escapePixels=nullptr)
 {
     using H = Hypercomplex<Dim,T>;
 
@@ -217,6 +223,7 @@ inline void runFractalCPU(
         // Inner Loop: Columns (x) - Continuous memory writing
         for (int x = 0; x < width; ++x) {
             x_quat = H(static_cast<T>(x));
+            auto rng=orbitExpressionRNG((uint64_t(y)*width+x)^seed);
 
             setHypercomplexValues<Dim,T>(juliaset, c, z, juliaset_c,
                                     xmin + x * dx,
@@ -231,10 +238,11 @@ inline void runFractalCPU(
             while (!escaped && iteration < max_iter && !stopFlag.load(std::memory_order_relaxed)) {
                 it_quat = H(static_cast<T>(iteration));
                 
+                const auto previousRng=rng.state;
                 evaluateBytecode(last_it_z, globalBytecode, bytecodeSize,
-                              threadVarEntries, arrEntries);
+                              threadVarEntries, arrEntries,&rng);
 
-                bool same=fast_mode && std::equal(last_it_z.v,last_it_z.v+Dim,z.v);
+                bool same=fast_mode && rng.state==previousRng && std::equal(last_it_z.v,last_it_z.v+Dim,z.v);
                 z = last_it_z;
                 H::mag_squared(magSq, z);
                 ++iteration;
@@ -243,10 +251,10 @@ inline void runFractalCPU(
                 if(same)break;
             }
 
-            update_output(output, array_top_colors_outside, array_top_colors_lake,
-                        invalid?H::invalidValue():(!std::isfinite(magSq)||magSq<std::numeric_limits<T>::min()?H::mag(z):my_sqrt(magSq)), width,
-                        iteration, x, y, ignore_it ? true : !escaped,
-                        top_colors_outside, top_colors_lake, lake, false);
+            double norm=invalid?H::invalidValue():(!std::isfinite(magSq)||magSq<std::numeric_limits<T>::min()?H::mag(z):my_sqrt(magSq));
+            if(escapePixels)escapePixels[size_t(y)*width+x]={norm,iteration,!escaped};
+            update_output(output, array_top_colors_outside, array_top_colors_lake,norm,width,
+                        iteration,x,y,ignore_it||!escaped,top_colors_outside,top_colors_lake,lake,false);
         }
     }
 }

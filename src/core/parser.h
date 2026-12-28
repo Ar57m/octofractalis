@@ -1047,7 +1047,7 @@ HOST_DEVICE inline void evaluateBytecode(
     const Instruction<Dim,Hypercomplex<Dim,T>>* code,
     size_t size,
     const VariableEntry<Dim,Hypercomplex<Dim,T>>* vars,
-    const ArrayEntry* arrays)
+    const ArrayEntry* arrays, ExpressionRNG* rng=nullptr)
 {
     alignas(alignof(Hypercomplex<Dim,T>)) Hypercomplex<Dim,T> R[MAX_REGISTERS]{};
     // bool hasError = false;
@@ -1168,7 +1168,7 @@ HOST_DEVICE inline void evaluateBytecode(
 
 #ifndef USE_CUDA
             case OP_RAND:
-                Hypercomplex<Dim,T>::random(R[inst.out],R[inst.in1],R[inst.in2], R[inst.in3]);
+                Hypercomplex<Dim,T>::random(R[inst.out],R[inst.in1],R[inst.in2], R[inst.in3],rng);
                 break;
 #endif
 

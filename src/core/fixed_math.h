@@ -2,7 +2,7 @@
 #include "big_fixed.h"
 #include "hypercomplex_product.h"
 #include "fixed_special_constants.h"
-#include <random>
+#include "expression_rng.h"
 
 template<class S> struct FixedMathKernel {
     static S pi(){static const S p("3.14159265358979323846264338327950288419716939937510582097494459230781640628620899862803482534211706798214808651328230664709384460955058223172535940812848111745028410270193852110555964462294895493038196442881097566593344612847564823378678317");return p;}
@@ -184,17 +184,28 @@ template<int Dim,class S,bool Guard=true> struct FixedHyper {
         auto half=angle.v[0]/S(2);auto rotor=axis.slice(M::cos(half),M::sin(half));
         return (rotor* *this)*rotor.conj();
     }
-    static FixedHyper random(const FixedHyper& a,const FixedHyper& b,const FixedHyper& seed){
-        if constexpr(Guard){W::error=false;return narrow(WH::random(a.widen(),b.widen(),seed.widen()));}
+    static FixedHyper random(const FixedHyper& a,const FixedHyper& b,const FixedHyper& seed,ExpressionRNG* stream=nullptr){
         auto key=seed.v[0].magnitude().limbs[S::limbCount-S::fractionLimbs-1];
-        static thread_local std::mt19937 rng;
-        if(key)rng.seed(key);else{static thread_local std::random_device rd;rng.seed(rd());}
-        FixedHyper r;for(int i=0;i<Dim;++i){
+        ExpressionRNG local{key};
+        ExpressionRNG& rng=key?local:(stream?*stream:standaloneExpressionRNG());
+        FixedHyper r;
+        for(int i=0;i<Dim;++i){
             auto lo=std::min(a.v[i],b.v[i]),hi=std::max(a.v[i],b.v[i]);
             if(lo==hi){r.v[i]=lo;continue;}
-            S unit;for(int j=S::limbCount-S::fractionLimbs;j<S::limbCount;++j)unit.limbs[j]=rng();
-            r.v[i]=lo+(hi-lo)*unit;
-        }return r;
+            S unit;
+            for(int j=S::limbCount-S::fractionLimbs;j<S::limbCount;){
+                uint64_t bits=rng.next();unit.limbs[j++]=uint32_t(bits>>32);
+                if(j<S::limbCount)unit.limbs[j++]=uint32_t(bits);
+            }
+            if constexpr(Guard){
+                W::error=false;
+                auto l=lo.template convert<W>(),h=hi.template convert<W>();
+                auto value=l+(h-l)*unit.template convert<W>();
+                if(W::error){S::fail();return {};}
+                r.v[i]=value.template convert<S>();
+            }else r.v[i]=lo+(hi-lo)*unit;
+        }
+        return r;
     }
     FixedHyper logGamma()const{
         if(v[0]<S("0.5")){

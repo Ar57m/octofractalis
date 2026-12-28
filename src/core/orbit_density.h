@@ -6,13 +6,6 @@ static inline double fract01(double x) {
     return x - std::floor(x);
 }
 
-static inline uint64_t splitmix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
-
 static inline double halton(uint32_t index, uint32_t base) {
     double f = 1.0;
     double r = 0.0;
@@ -261,10 +254,11 @@ void runFractalFlameCPU(uint8_t* output,const uint32_t* palette,const Expression
                         setHypercomplexValues<Dim,T>(julia,c,z,cv,-2.5+4*halton(uint32_t(key)+1u,2),-2+4*halton(uint32_t(key>>32)+1u,3),zv);
                     }else setHypercomplexValues<Dim,T>(julia,c,z,cv,xmin+(x+halton(uint32_t(key)+1u,2))*dx,ymin+(y+halton(uint32_t(key>>32)+1u,3))*dy,zv);
                     if(!z.finite()||!c.finite())continue;
+                    auto exprRng=orbitExpressionRNG(key);
                     double energy=1.0,spectrum=fract01(std::log1p(H::mag(julia?c:z))*0.371);
                     for(int k=0;k<iterations&&!stop.load(std::memory_order_relaxed);++k){
                         it=H(k);xh=H(z.v[0]);yh=H(z.v[1]);size_t mode=size_t(k)%parsers.size();
-                        auto& p=*parsers[mode];evaluateBytecode(next,p.getBytecode(),p.getBytecodeSize(),vars,arr);
+                        auto& p=*parsers[mode];evaluateBytecode(next,p.getBytecode(),p.getBytecodeSize(),vars,arr,&exprRng);
                         if(!next.finite())break;
                         double ds=0;for(int j=0;j<Dim;++j){double d=next.v[j]-z.v[j];ds+=d*d;}
                         double distance=2*piValue*std::sqrt(std::max(ds,1e-28));
@@ -338,11 +332,12 @@ void runBuddhabrot(uint8_t* output,const uint32_t* palette,int palette_last,cons
             int cell=0;double weight=1;
             if(adaptive){cell=map.choose(double(splitmix64(key)>>11)*0x1p-53);weight=map.weight(cell);sx=-2.5+4*(cell%DensityProposal::side+halton(uint32_t(key),2))/DensityProposal::side;sy=-2+4*(cell/DensityProposal::side+halton(uint32_t(key>>32),3))/DensityProposal::side;}
             if(settings.viewportSample){int64_t p=s/settings.samples;sx=xmin+(p%w+halton(uint32_t(key),2))*step;sy=ymin+(p/w+halton(uint32_t(key>>32),3))*stepY;}
+            auto exprRng=orbitExpressionRNG(key);
             setHypercomplexValues<Dim,T>(julia,c,z,cv,sx,sy,zv);points.clear();bool escaped=false;
             x=H(sx);y=H(sy);
             for(int k=0;k<iterations;++k){
                 if((k&31)==0&&stop.load(std::memory_order_relaxed))break;
-                it=H(k);evaluateBytecode(next,parser.getBytecode(),parser.getBytecodeSize(),vars,arr);z=next;
+                it=H(k);evaluateBytecode(next,parser.getBytecode(),parser.getBytecodeSize(),vars,arr,&exprRng);z=next;
                 T mag;H::mag_squared(mag,z);
                 if(!std::isfinite(mag)&&!z.finite())break;
                 if(z.escapedRadius(radius,mag)){escaped=true;break;}

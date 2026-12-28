@@ -5,7 +5,7 @@
 #include "core/app_core.h"
 #include "core/fractal_interface.h"
 
-const char* APP_VERSION = "v0.8.0";
+const char* APP_VERSION = "v0.8.1";
 
 RuntimeState g_runtime;
 AppState state;

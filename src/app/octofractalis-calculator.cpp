@@ -124,7 +124,7 @@ template<int D> void precision(int bits){
 int main(int argc,char** argv){
     if(argc==2&&std::string(argv[1])=="--plain")plainConsole=true;
     else if(argc!=1){std::cerr<<"Usage: octofractalis-calculator [--plain]\n";return 1;}
-    std::cout<<"OctoFractalis calculator v0.8.0\n";
+    std::cout<<"OctoFractalis calculator v0.8.1\n";
     int dim=choice("Dimension (2 complex, 4 quaternion, 8 octonion): ");
     if(dim!=2&&dim!=4&&dim!=8){std::cerr<<"Invalid dimension\n";return 1;}
     int bits=choice("Precision (32 FP32, 64 FP64, 128/256/512 fixed): ");
