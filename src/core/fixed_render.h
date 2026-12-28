@@ -15,7 +15,7 @@
 
 template<int D,int F>
 void renderFixed(uint8_t* dst,const std::vector<uint32_t>& po,const std::vector<uint32_t>& pl,const std::string& expr,
-                 const ExactSettings& e,int w,int h,int iterations,bool julia,bool fast,bool lake,bool ignore,std::atomic<bool>& stop,int aw=0,int ah=0){
+                 const ExactSettings& e,int w,int h,int iterations,bool julia,bool fast,bool lake,bool ignore,std::atomic<bool>& stop,int aw=0,int ah=0,uint32_t seed=1,EscapePixel* escapePixels=nullptr){
     using S=BigFixed<F+2,F>;using H=FixedHyper<D,S>;
     S::error=false;
     auto camera=cameraStep(e.zoom,h);
@@ -44,12 +44,12 @@ void renderFixed(uint8_t* dst,const std::vector<uint32_t>& po,const std::vector<
             if(stop.load(std::memory_order_relaxed))break;
             S::error=false;H vars[8];std::copy(std::begin(constants),std::end(constants),vars);
             vars[0]=z0;vars[1]=c0;auto& p=vars[julia?0:1];p.v[0]=xmin+sx*S(x);p.v[1]=ymin+step*S(y);
-            vars[6]=H(y);vars[7]=H(x);S mag;int it=0;bool escaped=false;
+            vars[6]=H(y);vars[7]=H(x);auto rng=orbitExpressionRNG((uint64_t(y)*w+x)^seed);S mag;int it=0;bool escaped=false;
             for(;it<iterations&&!S::error;++it){
                 if((it&31)==0&&stop.load(std::memory_order_relaxed))break;
-                vars[5]=H(it);H next;fixedEvaluate(next,code,count,vars);
+                vars[5]=H(it);H next;auto previousRng=rng.state;fixedEvaluate(next,code,count,vars,nullptr,&rng);
                 if(S::error)break;
-                bool same=next==vars[0];vars[0]=next;
+                bool same=rng.state==previousRng&&next==vars[0];vars[0]=next;
                 // A component beyond the radius already guarantees escape, without squaring large values.
                 for(auto a:next.v)if(a>radius||a<-radius){escaped=true;break;}
                 if(!escaped){
@@ -58,8 +58,11 @@ void renderFixed(uint8_t* dst,const std::vector<uint32_t>& po,const std::vector<
                 }
                 if(escaped){++it;break;}if(fast&&same){++it;break;}
             }
-            if(S::error){++bad;size_t idx=(size_t(y)*w+x)*4;dst[idx]=255;dst[idx+1]=0;dst[idx+2]=255;dst[idx+3]=255;}
-            else {double norm=0;for(auto a:vars[0].v)norm=std::hypot(norm,a.toDouble());update_output(dst,po.data(),pl.data(),norm,w,it,x,y,ignore||!escaped,int(po.size())-1,int(pl.size())-1,lake,false);}
+            double norm=0;
+            if(S::error){++bad;norm=std::numeric_limits<double>::quiet_NaN();}
+            else for(auto a:vars[0].v)norm=std::hypot(norm,a.toDouble());
+            if(escapePixels)escapePixels[size_t(y)*w+x]={norm,uint16_t(it),!escaped};
+            update_output(dst,po.data(),pl.data(),norm,w,it,x,y,ignore||!escaped,int(po.size())-1,int(pl.size())-1,lake,false);
         }
     }
     if(bad)fprintf(stderr,"Fixed precision: %llu pixels exceeded range or hit an undefined operation (magenta).\n",(unsigned long long)bad);
@@ -79,7 +82,7 @@ struct FixedProgram {
         for(size_t i=0;i<parser->getBytecodeSize();++i)
             if(!fixedSupported(parser->getBytecode()[i].op))throw std::invalid_argument("operation unavailable at fixed precision");
     }
-    H eval(const H* vars)const{H r;fixedEvaluate(r,parser->getBytecode(),parser->getBytecodeSize(),vars);return r;}
+    H eval(const H* vars,ExpressionRNG* rng=nullptr)const{H r;fixedEvaluate(r,parser->getBytecode(),parser->getBytecodeSize(),vars,nullptr,rng);return r;}
 };
 
 template<class S> struct FixedProjection {
@@ -130,6 +133,7 @@ void renderFixedDensity(uint8_t* dst,const std::vector<uint32_t>& palette,const 
             if(!flame&&settings.viewportSample)seed=uint64_t(pixel)*0xBF58476D1CE4E5B9ULL^(uint64_t(sample)+settings.sampleOffset)*0x94D049BB133111EBULL;
             if(flame&&settings.lightWorldSample)seed=uint64_t(pixel)+uint64_t(w)*h*(sample+settings.sampleOffset);
             auto key=splitmix64(seed^settings.seed);
+            auto rng=orbitExpressionRNG(key);
             S rx=S::fromDouble(halton(uint32_t(key)+(flame?1u:0u),2)),ry=S::fromDouble(halton(uint32_t(key>>32)+(flame?1u:0u),3));
             S px,py;
             if(flame?!settings.lightWorldSample:settings.viewportSample){px=camera.xmin+camera.sx*(S(x)+rx);py=camera.ymin+camera.sy*(S(y)+ry);}
@@ -144,7 +148,7 @@ void renderFixedDensity(uint8_t* dst,const std::vector<uint32_t>& palette,const 
             for(int it=0;it<iterations&&!S::error&&!stop.load(std::memory_order_relaxed);++it){
                 auto z=vars[0];vars[5]=H(it);
                 if(flame){vars[6]=H(z.v[1]);vars[7]=H(z.v[0]);}
-                auto next=programs[size_t(it)%programs.size()].eval(vars);
+                auto next=programs[size_t(it)%programs.size()].eval(vars,&rng);
                 if(S::error)break;
                 if(!flame){
                     vars[0]=next;

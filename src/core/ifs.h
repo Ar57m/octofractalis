@@ -84,11 +84,8 @@ inline void flameFilter(std::vector<FlameRGB>& hist,int w,int h,int filter,doubl
         hist.swap(tmp);
     }
 }
-inline void flameToneMap(const std::vector<FlameRGB>& raw,uint8_t* output,int w,int h,const OrbitSettings& settings,std::atomic<bool>& stop){
-    std::vector<FlameRGB> filtered;
-    auto levels=flameDensityLevels(raw,settings.whitePercentile);
-    if(settings.filter){filtered=raw;flameFilter(filtered,w,h,settings.filter,levels.first,stop);levels=flameDensityLevels(filtered,settings.whitePercentile);}
-    const auto& hist=settings.filter?filtered:raw;
+inline void flameToneMapPixels(const std::vector<FlameRGB>& hist,uint8_t* output,
+        const OrbitSettings& settings,std::pair<double,double> levels){
     double normal=std::log1p(levels.second/levels.first);
     if(settings.ifsPeakTone){double peak=0;for(auto& p:hist)peak=std::max(peak,p.density);normal=std::log1p(peak);}
     normal=std::max(normal,1e-30);
@@ -104,6 +101,17 @@ inline void flameToneMap(const std::vector<FlameRGB>& raw,uint8_t* output,int w,
         double highlight=settings.ifsPeakTone?0:.18*light*light*light;
         for(int j=0;j<3;++j)dst[j]=uint8_t(std::clamp(light*(rgb[j]*gain*(1-highlight)+peak*gain*highlight),0.,255.));
     }
+}
+inline void flameToneMapOwned(std::vector<FlameRGB>& hist,uint8_t* output,int w,int h,
+        const OrbitSettings& settings,std::atomic<bool>& stop){
+    auto levels=flameDensityLevels(hist,settings.whitePercentile);
+    if(settings.filter){flameFilter(hist,w,h,settings.filter,levels.first,stop);levels=flameDensityLevels(hist,settings.whitePercentile);}
+    flameToneMapPixels(hist,output,settings,levels);
+}
+inline void flameToneMap(const std::vector<FlameRGB>& raw,uint8_t* output,int w,int h,
+        const OrbitSettings& settings,std::atomic<bool>& stop){
+    if(settings.filter){auto filtered=raw;flameToneMapOwned(filtered,output,w,h,settings,stop);}
+    else flameToneMapPixels(raw,output,settings,flameDensityLevels(raw,settings.whitePercentile));
 }
 template<int D,class T=DefaultType>
 IFSStats runIFS(uint8_t* output,const uint32_t* palette,int last,
@@ -141,7 +149,10 @@ IFSStats runIFS(uint8_t* output,const uint32_t* palette,int last,
     #ifdef _OPENMP
     threads=omp_get_max_threads();
     #endif
-    bool dense=!adaptive&&hist.size()*sizeof(FlameRGB)*size_t(threads)<=64*1024*1024;
+    // Dense worker histograms are only worthwhile when their scan cost is amortized.
+    const uint64_t orbitBudget=uint64_t(chains)*uint64_t(std::max(0,iterations-settings.burnIn));
+    bool dense=!adaptive&&hist.size()<=size_t(64*1024*1024)/sizeof(FlameRGB)/size_t(threads)
+        &&orbitBudget>=uint64_t(hist.size())*uint64_t(threads);
     for(int64_t start=0;start<chains&&!stop;start+=batch){
         #pragma omp parallel reduction(+:evaluations,plotted,invalid)
         {
@@ -154,6 +165,8 @@ IFSStats runIFS(uint8_t* output,const uint32_t* palette,int last,
                 if(stop.load(std::memory_order_relaxed))continue;
                 uint64_t index=uint64_t(s)+settings.chainOffset+uint64_t(w)*h*settings.sampleOffset;
                 uint64_t rng=splitmix64(index^settings.seed);
+                auto exprRng=orbitExpressionRNG(rng);
+                auto finalRng=orbitExpressionRNG(rng^0xA0761D6478BD642FULL);
                 auto random=[&](){rng=splitmix64(rng);return double(rng>>11)*0x1p-53;};
                 double u=random(),v=random(),weight=1;int cell=0;
                 if(adaptive){cell=map.choose(random());u=(cell%DensityProposal::side+u)/DensityProposal::side;v=(cell/DensityProposal::side+v)/DensityProposal::side;weight=map.weight(cell);}
@@ -165,7 +178,7 @@ IFSStats runIFS(uint8_t* output,const uint32_t* palette,int last,
                     if((k&31)==0&&stop.load(std::memory_order_relaxed))break;
                     int mode=count==1?0:std::min(count-1,int(std::upper_bound(cdf.begin(),cdf.end(),random())-cdf.begin()));
                     it=H(k);x=H(z.v[0]);y=H(z.v[1]);
-                    evaluateBytecode(next,programs[mode]->getBytecode(),programs[mode]->getBytecodeSize(),vars,arr);++evaluations;
+                    evaluateBytecode(next,programs[mode]->getBytecode(),programs[mode]->getBytecodeSize(),vars,arr,&exprRng);++evaluations;
                     if(!next.finite()){++invalid;break;}
                     z=next;color=(color+col[mode])*.5;
                     if(settings.ifsColor!=0){
@@ -180,7 +193,7 @@ IFSStats runIFS(uint8_t* output,const uint32_t* palette,int last,
                     point=z;
                     if(final){
                         x=H(z.v[0]);y=H(z.v[1]);
-                        evaluateBytecode(point,final->getBytecode(),final->getBytecodeSize(),vars,arr);++evaluations;
+                        evaluateBytecode(point,final->getBytecode(),final->getBytecodeSize(),vars,arr,&finalRng);++evaluations;
                         if(!point.finite()){++invalid;continue;}
                     }
                     double fx=(double(point.v[0])-xmin)/dx,fy=(double(point.v[1])-ymin)/dy;
@@ -199,6 +212,7 @@ IFSStats runIFS(uint8_t* output,const uint32_t* palette,int last,
         }
         if(adaptive)map.update();
     }
-    flameToneMap(hist,output,w,h,settings,stop);
+    if(raw)flameToneMap(hist,output,w,h,settings,stop);
+    else flameToneMapOwned(hist,output,w,h,settings,stop);
     return {evaluations,plotted,invalid};
 }

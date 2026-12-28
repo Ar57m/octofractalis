@@ -8,9 +8,9 @@
 #include <algorithm>
 #include "core/math_wrapper.h"
 #include "hypercomplex_product.h"
+#include "expression_rng.h"
 
 #ifndef USE_CUDA
-    #include <random>
     namespace ZetaTables {
         static const double Weights[33] = {
             9.999999998835846782e-01, -9.999999960418790579e-01, 9.999999345745891333e-01,
@@ -1074,42 +1074,20 @@ HOST_DEVICE static inline void lerp(
 
     #ifndef USE_CUDA
 
-    HOST_DEVICE static inline void random(
-        Hypercomplex& out,
-        const Hypercomplex& minVal,
-        const Hypercomplex& maxVal,
-        const Hypercomplex& seed)
+    static inline void random(
+        Hypercomplex& out, const Hypercomplex& minVal, const Hypercomplex& maxVal,
+        const Hypercomplex& seed, ExpressionRNG* stream=nullptr)
     {
         double seedValue=std::abs(double(seed.v[0]));
-        unsigned int finalSeed=std::isfinite(seedValue)?static_cast<unsigned int>(std::fmod(seedValue,4294967296.0)):0;
-
-        static thread_local std::mt19937 generator;
-        if (finalSeed < 1) {
-            static thread_local std::random_device device;
-            generator.seed(device());
-        } else {
-            generator.seed(finalSeed);
-        }
-        std::uniform_real_distribution<DefaultType> dist;
-        for (int i = 0; i < Dim; ++i) {
-            DefaultType a = minVal.v[i];
-            DefaultType b = maxVal.v[i];
-
-            // Ensure valid range per component
-            if (a > b) {
-                DefaultType tmp = a;
-                a = b;
-                b = tmp;
-            }
-
-            // Handle degenerate range
-            if (a == b) {
-                out.v[i] = a;
-                continue;
-            }
+        if(!std::isfinite(seedValue)){invalid(out);return;}
+        const uint32_t key=uint32_t(std::fmod(seedValue,4294967296.0));
+        ExpressionRNG local{key};
+        ExpressionRNG& rng=key?local:(stream?*stream:standaloneExpressionRNG());
+        for(int i=0;i<Dim;++i){
+            auto a=minVal.v[i],b=maxVal.v[i];
             if(!std::isfinite(a)||!std::isfinite(b)){invalid(out);return;}
-            if(std::isfinite(b-a)){dist.param(typename std::uniform_real_distribution<DefaultType>::param_type(a,b));out.v[i]=dist(generator);}
-            else out.v[i]=std::lerp(a,b,std::uniform_real_distribution<DefaultType>()(generator));
+            if(a>b)std::swap(a,b);
+            out.v[i]=a==b?a:std::lerp(a,b,rng.template unit<DefaultType>());
         }
     }
     #endif

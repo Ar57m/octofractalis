@@ -71,7 +71,7 @@ Condition and random:
 if(condition,a,b) — chooses a when re(condition) is nonzero, otherwise b. Both arguments are evaluated eagerly for compatibility.
 condition ? a : b — evaluates only the selected branch. For example, mag(z)>0?1/z:0. Logical operators &&, || and ! use the same real-component truth rule and return real 0 or 1. && and || skip the right operand if its value cannot change the result. The single & remains cosine similarity.
 
-rand(a,b,seed) — componentwise random interpolation between bounds; zero seed is nondeterministic. Seeded random streams are not identical between numeric backends.
+rand(a,b,seed) — componentwise random interpolation between bounds using SplitMix64. A nonzero integer seed repeats the same value for the same bounds and precision. A zero seed advances an independent per-orbit stream derived from the render seed (in the calculator, a session-local random stream). Seed conversion uses the low 32 bits of the absolute integer part of the real component. Results may differ across precision modes and from v0.8.0. Density sampling is unchanged. The IFS final transform has its own expression stream.
 
 Geometry (all return a nonnegative real value, using Euclidean component geometry in the active 2/4/8 dimensions):
 - distance(a,b): distance between points.

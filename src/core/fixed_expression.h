@@ -3,7 +3,7 @@
 #include "parser.h"
 
 template<int D,class S>
-void fixedEvaluate(FixedHyper<D,S>& out,const Instruction<D,FixedHyper<D,S>>* code,size_t count,const FixedHyper<D,S>* vars,const ArrayEntry* arrays=nullptr){
+void fixedEvaluate(FixedHyper<D,S>& out,const Instruction<D,FixedHyper<D,S>>* code,size_t count,const FixedHyper<D,S>* vars,const ArrayEntry* arrays=nullptr,ExpressionRNG* rng=nullptr){
     using H=FixedHyper<D,S>; H r[MAX_REGISTERS]{};
     for(size_t i=0;i<count&&!S::error;++i){
         auto& k=code[i];const auto& a=r[k.in1];const auto& b=r[k.in2];const auto& c=r[k.in3];H v;
@@ -38,7 +38,7 @@ void fixedEvaluate(FixedHyper<D,S>& out,const Instruction<D,FixedHyper<D,S>>* co
             case OP_SIN:v=a.sin();break;case OP_COS:v=a.cos();break;case OP_TAN:v=a.tan();break;
             case OP_SINH:v=a.sinh();break;case OP_COSH:v=a.cosh();break;case OP_TANH:v=a.tanh();break;
             case OP_ARG:v=H(a.angle());break;
-            case OP_SPIN:v=a.spin(b,c);break;case OP_ROTATION:v=a.rotate(b,c);break;case OP_RAND:v=H::random(a,b,c);break;
+            case OP_SPIN:v=a.spin(b,c);break;case OP_ROTATION:v=a.rotate(b,c);break;case OP_RAND:v=H::random(a,b,c,rng);break;
             case OP_ARRAY_ACCESS:{
                 if(arrays){
                     const auto& ar=arrays[k.data.arrayIndex];

@@ -6,6 +6,7 @@
 #include <numeric>
 #include <limits>
 #include <unordered_map>
+#include <memory>
 
 struct RGB {
     uint8_t r;
@@ -140,14 +141,14 @@ inline bool ExtractPaletteFromImage(
     int height = 0;
     int channels = 0;
 
-    unsigned char* data =
+    std::unique_ptr<unsigned char[], decltype(&stbi_image_free)> data(
         stbi_load(
             path.c_str(),
             &width,
             &height,
             &channels,
             3
-        );
+        ), &stbi_image_free);
 
     if (!data) {
 
@@ -161,9 +162,9 @@ inline bool ExtractPaletteFromImage(
 
     std::unordered_map<uint32_t, uint32_t> frequency;
 
-    const int pixelCount = width * height;
+    const size_t pixelCount = size_t(width) * size_t(height);
 
-    for (int i = 0; i < pixelCount; ++i) {
+    for (size_t i = 0; i < pixelCount; ++i) {
 
         const uint8_t r = data[i * 3 + 0];
         const uint8_t g = data[i * 3 + 1];
@@ -174,6 +175,8 @@ inline bool ExtractPaletteFromImage(
 
         frequency[packed]++;
     }
+
+    data.reset();
 
     std::vector<PaletteColor> colors;
     colors.reserve(frequency.size());
@@ -199,6 +202,8 @@ inline bool ExtractPaletteFromImage(
 
         colors.push_back(c);
     }
+
+    std::unordered_map<uint32_t,uint32_t>().swap(frequency);
 
     std::sort(
         colors.begin(),
@@ -246,7 +251,6 @@ inline bool ExtractPaletteFromImage(
 
     if (filtered.size() < 2) {
 
-        stbi_image_free(data);
         return false;
     }
 
@@ -262,8 +266,6 @@ inline bool ExtractPaletteFromImage(
                 filtered[i].rgb.b
             );
     }
-
-    stbi_image_free(data);
 
     return true;
 }
