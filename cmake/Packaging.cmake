@@ -11,8 +11,11 @@ set(octo_root octofractalis)
 install(TARGETS ${octo_targets} RUNTIME DESTINATION "${octo_root}")
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/presets" "${PROJECT_SOURCE_DIR}/palettes"
         DESTINATION "${octo_root}")
-install(FILES "${PROJECT_SOURCE_DIR}/images/README.txt" DESTINATION "${octo_root}/images" RENAME README.txt)
-install(FILES "${PROJECT_SOURCE_DIR}/jsons/README.txt" DESTINATION "${octo_root}/jsons" RENAME README.txt)
+install(FILES "${PROJECT_SOURCE_DIR}/images/generated_images_will_be_here.txt"
+        DESTINATION "${octo_root}/images")
+
+install(FILES "${PROJECT_SOURCE_DIR}/jsons/generated_jsons_will_be_here.txt"
+        DESTINATION "${octo_root}/jsons")
 install(FILES "${PROJECT_SOURCE_DIR}/README.md" "${PROJECT_SOURCE_DIR}/EXPRESSION_REFERENCE.md"
               "${PROJECT_SOURCE_DIR}/LICENSE" "${PROJECT_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt"
         DESTINATION "${octo_root}")
@@ -59,7 +62,7 @@ set(CPACK_PACKAGE_DIRECTORY "${PROJECT_SOURCE_DIR}/dist")
 set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
 set(CPACK_PACKAGE_CHECKSUM SHA256)
 set(CPACK_MONOLITHIC_INSTALL ON)
-set(CPACK_OCTO_REQUIRED_PATHS "images/README.txt;jsons/README.txt;README.md;EXPRESSION_REFERENCE.md;LICENSE;THIRD_PARTY_NOTICES.txt")
+set(CPACK_OCTO_REQUIRED_PATHS "images/generated_images_will_be_here.txt;jsons/generated_jsons_will_be_here.txt;README.md;EXPRESSION_REFERENCE.md;LICENSE;THIRD_PARTY_NOTICES.txt")
 foreach(t IN LISTS octo_targets)
   list(APPEND CPACK_OCTO_REQUIRED_PATHS "${t}${CMAKE_EXECUTABLE_SUFFIX}")
 endforeach()
